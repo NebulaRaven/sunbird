@@ -2336,6 +2336,18 @@ impl Platform for Desktop {
          #[cfg(not(all(x86_desktop, not(target_os = "macos"))))]
          return Err(UiRefusal::NotOnThisPlatform);
       }
+      if decoration == Decoration::MessageAuthor && !headers::has_author_text() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      if decoration == Decoration::GuildMemberName {
+         #[cfg(all(windows, x86_desktop))]
+         return members::GUILD_MEMBERS
+            .ready()
+            .then_some(())
+            .ok_or(UiRefusal::NotFoundInThisBuild);
+         #[cfg(not(all(windows, x86_desktop)))]
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
       if decoration == Decoration::TimeoutTooltip && !headers::has_timeout_icon()
          || decoration == Decoration::MessageEdits
             && !(edits::installed() && accessories::tints_body())
@@ -2440,6 +2452,15 @@ impl Platform for Desktop {
    fn redecorate(&self, decorator: &WasmDecorator, id: Option<u64>) {
       redecorate(decorator.decoration, id);
    }
+
+   fn published_members(&self, at: Decoration) {
+      match at {
+         Decoration::MessageAuthor => accessories::redraw(),
+         #[cfg(all(windows, x86_desktop))]
+         Decoration::GuildMemberName => redraw::invalidate_or_fallback(&[redraw::Target::Members]),
+         _ => {},
+      }
+   }
 }
 
 /// Forgets what was drawn at `decoration` for `id`, or for every item.
@@ -2447,6 +2468,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
    match decoration {
       Decoration::MessageContent
       | Decoration::MessageHeader
+      | Decoration::MessageAuthor
       | Decoration::MessageMark
       | Decoration::TimeoutTooltip
       | Decoration::MessageContentMarkup
@@ -2456,6 +2478,10 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::MessageToolbar
       | Decoration::MessageMedia => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
+      Decoration::GuildMemberName => {
+         #[cfg(all(windows, x86_desktop))]
+         members::GUILD_MEMBERS.redecorate(id);
+      },
       Decoration::ProfileSection => {},
       #[cfg(x86_desktop)]
       Decoration::ComposerCount => char_count::redecorate(),

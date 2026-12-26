@@ -444,6 +444,8 @@ pub enum Decoration {
    MessageContent,
    /// After a message's timestamp, by message id.
    MessageHeader,
+   /// Only after the author in a visible message header, by message id.
+   MessageAuthor,
    /// A small mark on a message, by message id: after the author's name
    /// where the message shows one, else beside its text while the pointer is
    /// over the message, or under its content where a row cannot tell the
@@ -459,6 +461,8 @@ pub enum Decoration {
    /// After a name in the member and DM lists, and after the display name on
    /// phone profiles, by user id.
    MemberName,
+   /// A server member row by user id, with its server available to the renderer.
+   GuildMemberName,
    /// After the author's name in message headers, by user id.
    AuthorName,
    /// Before a channel's name, by channel id.
@@ -2062,6 +2066,9 @@ pub trait Platform: Sync {
    /// Forgets what `decorator` drew for item `id`, or for every item, and
    /// asks it again.
    fn redecorate(&self, _decorator: &WasmDecorator, _id: Option<u64>) {}
+
+   /// New server-scoped labels can be painted directly from the runtime.
+   fn published_members(&self, _at: Decoration) {}
 }
 
 #[cfg(test)]
