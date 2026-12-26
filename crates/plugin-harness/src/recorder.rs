@@ -115,6 +115,7 @@ pub struct Placement {
 
 struct State {
    query:    Option<[Delivery; 2]>,
+   on_read:  Option<Delivery>,
    answer:   Option<Delivery>,
    fetch:    Option<Delivery>,
    drawn:    Option<(u64, Arc<str>)>,
@@ -326,6 +327,7 @@ impl Recorder {
       run(state.get_or_insert_with(|| {
          State {
             query:    None,
+            on_read:  None,
             answer:   None,
             fetch:    None,
             drawn:    None,
@@ -387,6 +389,10 @@ impl Recorder {
 
    pub fn on_query(&self, deliveries: [Delivery; 2]) {
       self.with(|state| state.query = Some(deliveries));
+   }
+
+   pub fn on_next_read(&self, deliver: Delivery) {
+      self.with(|state| state.on_read = Some(deliver));
    }
 
    pub fn before_answer(&self, deliver: Delivery) {
@@ -741,6 +747,9 @@ impl Platform for Recorder {
 
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       record(format!("query {sql}"));
+      if let Some(deliver) = self.with(|state| state.on_read.take()) {
+         deliver();
+      }
       let messages = sql.contains("FROM messages");
       let after = if messages {
          self
@@ -1244,8 +1253,12 @@ impl Platform for Recorder {
    fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
       self.with(|state| {
          match (decoration, state.host) {
-            (Decoration::TimeoutTooltip, Host::Linux | Host::Windows) => Ok(()),
-            (Decoration::TimeoutTooltip, _) => Err(UiRefusal::NotOnThisPlatform),
+            (Decoration::MessageAuthor, host) => host.desktop_ui(),
+            (Decoration::GuildMemberName, Host::Windows)
+            | (Decoration::TimeoutTooltip, Host::Linux | Host::Windows) => Ok(()),
+            (Decoration::GuildMemberName | Decoration::TimeoutTooltip, _) => {
+               Err(UiRefusal::NotOnThisPlatform)
+            },
             _ => Ok(()),
          }
       })
