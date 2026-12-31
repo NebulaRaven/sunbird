@@ -281,65 +281,66 @@ fn owner_formatter(ix: &Index<'_>) -> Option<usize> {
 /// On Win64 the row prepares an `Option<SmolStr>` before adding the name.
 /// Match the formatter's result, the hidden arm's None and the subsequent
 /// copy into the owner child, so the slot is live at this exact name add.
+/// Each must be the only one in reach.
 fn owner_label(ix: &Index<'_>, steps: &[Step], add: usize, label: usize) -> Option<usize> {
    let (bp, _) = x86_frame(true);
    let first = ix.isa.arg(0)?;
-   let mut calls = steps[..add]
-      .iter()
-      .enumerate()
-      .filter(|(_, s)| callee(s) == Some(label));
-   let (at, _) = calls.next()?;
-   if calls.next().is_some() {
-      return None;
-   }
-   let slot = steps[at.saturating_sub(3)..at].iter().find_map(|s| {
+   let second = ix.isa.arg(1)?;
+   let at = sole((0..add).filter(|&at| callee(&steps[at]) == Some(label)))?;
+   let slot = sole(steps[at.saturating_sub(3)..at].iter().filter_map(|s| {
       match s.op {
          Op::Offset { reg, base, offset } if reg == first && base == bp => Some(offset),
          _ => None,
       }
-   })?;
-   let hidden = steps[at + 1..add].iter().take(4).position(|s| {
-      matches!(s.op, Op::Store { base, offset, size: 1, value: Value::Imm(255) }
+   }))?;
+   let offset = usize::try_from(slot).ok()?;
+   let hidden = sole((at + 1..add).take(4).filter(|&hidden| {
+      matches!(steps[hidden].op, Op::Store { base, offset, size: 1, value: Value::Imm(255) }
          if base == bp && offset == slot)
-   })?;
-   let second = ix.isa.arg(1)?;
-   let copy = steps[add + 1..].windows(5).take(CALL_REACH).position(|part| {
-      let Some((word, base, tail)) = load(&part[0]) else {
+   }))?;
+   let copy = sole((add + 1..steps.len()).take(CALL_REACH).filter(|&copy| {
+      let Some(part) = steps.get(copy..copy + 5) else {
          return false;
       };
-      base == bp
-         && tail == slot + 16
-         && matches!(part[1].op, Op::Offset { reg, base, .. } if reg == second && base == bp)
-         && store(&part[2]) == Some((word, second, 16))
-   })?;
+      load(&part[0]).is_some_and(|(word, base, tail)| {
+         base == bp && tail == slot + 16 && store(&part[2]) == Some((word, second, 16))
+      }) && matches!(part[1].op, Op::Offset { reg, base, .. } if reg == second && base == bp)
+         && copies_head(ix, &part[3], &part[4], offset)
+   }))?;
    // The discriminant must stay intact from the hidden arm up to the copy.
-   let start = at + 1 + hidden + 1;
-   let read = add + 1 + copy + 3;
-   if steps[start..read].iter().any(|s| {
+   if steps[hidden + 1..copy + 3].iter().any(|s| {
       super::selectable::accesses(ix, s).iter().any(|a| {
          a.write && a.base == bp && a.offset <= slot && a.offset.saturating_add_unsigned(a.size) > slot
       })
    }) {
       return None;
    }
-   let src = decode(ix, &steps[read])?;
-   let dst = decode(ix, &steps[read + 1])?;
-   let offset = usize::try_from(slot).ok()?;
-   if !matches!(src.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps)
-      || src.op1_kind() != OpKind::Memory
-      || src.memory_base() != Register::RBP
-      || src.memory_index() != Register::None
-      || src.memory_displacement64() != offset as u64
-      || !matches!(dst.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps)
-      || dst.op0_kind() != OpKind::Memory
-      || dst.memory_base() != Register::RDX
-      || dst.memory_index() != Register::None
-      || dst.memory_displacement64() != 0
-      || dst.op1_register() != src.op0_register()
-   {
-      return None;
-   }
    Some(offset)
+}
+
+/// The only item, or none when there are more.
+fn sole<T>(mut found: impl Iterator<Item = T>) -> Option<T> {
+   let first = found.next()?;
+   found.next().is_none().then_some(first)
+}
+
+/// Whether `read` and `write` move the 16 bytes at frame + `slot` to where the
+/// second argument points.
+fn copies_head(ix: &Index<'_>, read: &Step, write: &Step, slot: usize) -> bool {
+   let (Some(src), Some(dst)) = (decode(ix, read), decode(ix, write)) else {
+      return false;
+   };
+   matches!(src.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps)
+      && src.op1_kind() == OpKind::Memory
+      && src.memory_base() == Register::RBP
+      && src.memory_index() == Register::None
+      && src.memory_displacement64() == slot as u64
+      && matches!(dst.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps)
+      && dst.op0_kind() == OpKind::Memory
+      && dst.memory_base() == Register::RDX
+      && dst.memory_index() == Register::None
+      && dst.memory_displacement64() == 0
+      && dst.op1_register() == src.op0_register()
 }
 
 #[test]
@@ -351,27 +352,50 @@ fn owner_label_needs_a_live_slot_across_the_name_add() {
       test_image::{BASE, image},
    };
 
-   let locate = |none, spill, source| {
-      let code = vec![
-         0x48, 0x8D, 0x4D, 32, // formatter output at frame + 32
-         0xE8, 0, 0, 0, 0,
-         0xC6, 0x45, 32, none, // hidden arm
-         0x48, 0x89, 0x45, spill,
-         0xE8, 0, 0, 0, 0, // add the name
-         0x48, 0x8B, 0x45, 48, 0x48, 0x8D, 0x55, 80, 0x48, 0x89, 0x42, 16,
-         0x0F, 0x10, 0x45, source, 0x0F, 0x11, 0x02, // copy to the child
-      ];
+   let call = [0xE8, 0, 0, 0, 0];
+   let output = [0x48, 0x8D, 0x4D, 32]; // formatter output at frame + 32
+   let hidden = |none| [0xC6, 0x45, 32, none];
+   let spill = |to| [0x48, 0x89, 0x45, to];
+   let copy = |source| {
+      [
+         0x48, 0x8B, 0x45, 48, 0x48, 0x8D, 0x55, 80, 0x48, 0x89, 0x42, 16, 0x0F, 0x10, 0x45,
+         source, 0x0F, 0x11, 0x02,
+      ]
+   };
+   // Calls the formatter after `before`, then adds the name after `between`.
+   let locate = |before: &[[u8; 4]], between: &[[u8; 4]], copies: &[[u8; 19]]| {
+      let formatter = BASE + before.as_flattened().len() + call.len();
+      let code = [
+         before.as_flattened(),
+         &call,
+         between.as_flattened(),
+         &call,
+         copies.as_flattened(),
+      ]
+      .concat();
       let end = BASE + code.len();
       let image = image(Format::Pe, code);
       let isa = Isa::X86_64 { win64: true };
       let ix = Index::new(&image, isa);
       let steps = op::decode(&image, isa, BASE, end);
-      owner_label(&ix, &steps, 4, BASE + 9)
+      owner_label(&ix, &steps, before.len() + 1 + between.len(), formatter)
    };
-   assert_eq!(locate(255, 24, 32), Some(32));
-   assert_eq!(locate(0, 24, 32), None);
-   assert_eq!(locate(255, 25, 32), None);
-   assert_eq!(locate(255, 24, 64), None);
+   let arms = [hidden(255), spill(24)];
+   assert_eq!(locate(&[output], &arms, &[copy(32)]), Some(32));
+   assert_eq!(
+      locate(&[output], &[hidden(0), spill(24)], &[copy(32)]),
+      None
+   );
+   assert_eq!(
+      locate(&[output], &[hidden(255), spill(25)], &[copy(32)]),
+      None
+   );
+   assert_eq!(locate(&[output], &arms, &[copy(64)]), None);
+   // A near miss doesn't count, but a second match leaves none to trust.
+   assert_eq!(locate(&[output], &arms, &[copy(64), copy(32)]), Some(32));
+   assert_eq!(locate(&[output; 2], &arms, &[copy(32)]), None);
+   assert_eq!(locate(&[output], &[hidden(255); 2], &[copy(32)]), None);
+   assert_eq!(locate(&[output], &arms, &[copy(32); 2]), None);
 }
 
 /// The functions `row` calls with the id it formats `member-{}-{}` from, by
