@@ -730,11 +730,20 @@ pub fn rendered(message_id: u64, json: Option<&str>) {
       }
       return;
    };
-   if let Ok(mut map) = AUTHORS.write() {
-      map.insert(message_id, Some(author));
-   }
+   learn(message_id, author);
    if names {
       let _ = HEADERS.lookup(author.id);
+   }
+}
+
+/// [`messages_by`] misses a message whose author was forgotten, so its labels
+/// may have changed since they were drawn.
+fn learn(message_id: u64, author: Author) {
+   let known = AUTHORS
+      .write()
+      .is_ok_and(|mut map| map.insert(message_id, Some(author)).flatten().is_some());
+   if !known {
+      accessories::requeue(message_id);
    }
 }
 
@@ -768,9 +777,7 @@ fn author_of(message_id: u64) -> Option<Author> {
    }
    // An already visible message can predate the first decorator.
    if let Some(author) = crate::rows::json(message_id).and_then(|json| Author::from_json(&json)) {
-      if let Ok(mut map) = AUTHORS.write() {
-         map.insert(message_id, Some(author));
-      }
+      learn(message_id, author);
       return Some(author);
    }
    if !HEADERS.active() {
@@ -816,9 +823,13 @@ fn resolver() -> &'static mpsc::Sender<u64> {
                   map.replace_at(message_id, revision, Some(unscoped))
                      .is_some()
                });
-               // Queues the decorations, or redraws with ones already known.
-               if stored && HEADERS.lookup(author).is_some() {
-                  redraw();
+               if stored {
+                  // As in `learn`.
+                  accessories::requeue(message_id);
+                  // Queues the decorations, or redraws with ones already known.
+                  if HEADERS.lookup(author).is_some() {
+                     redraw();
+                  }
                }
             }
          });
@@ -1518,6 +1529,22 @@ mod tests {
       accessories::published(&[(9, user)]);
       let current = messages.map(|(id, revision)| accessories::is_current(id, revision));
       assert_eq!(current, [false, true, false]);
+   }
+
+   #[test]
+   fn a_forgotten_author_outdates_what_was_drawn() {
+      let id = MIN_SNOWFLAKE + 7010;
+      let author = Author {
+         id:     MIN_SNOWFLAKE + 59,
+         origin: None,
+      };
+      learn(id, author);
+      let drawn = accessories::begin_render(id).unwrap();
+      learn(id, author);
+      assert!(accessories::is_current(id, drawn));
+      AUTHORS.write().unwrap().remove(id);
+      learn(id, author);
+      assert!(!accessories::is_current(id, drawn));
    }
 
    #[test]

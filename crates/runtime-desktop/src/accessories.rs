@@ -415,7 +415,7 @@ pub fn published(members: &[(u64, u64)]) {
 }
 
 /// False when nothing was drawn for `id` yet.
-fn requeue(id: u64) -> bool {
+pub fn requeue(id: u64) -> bool {
    // Wasm decorators only answer on the worker, so dropping the entry drew
    // the row bare until it did (a one-frame flicker on each redecorate).
    let queued = CACHE.write().is_ok_and(|mut map| {
