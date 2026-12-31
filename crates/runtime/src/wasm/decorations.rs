@@ -43,6 +43,7 @@ struct Registration {
 
 mod members;
 pub use members::{
+   Published,
    guild_for_channel,
    published,
 };

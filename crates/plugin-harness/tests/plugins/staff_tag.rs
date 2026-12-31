@@ -2,8 +2,8 @@ use phoenix_runtime::{
    Decoration,
    Rendered,
    wasm::decorations::{
+      self,
       guild_for_channel,
-      published,
    },
 };
 use plugin_harness::{
@@ -30,6 +30,16 @@ fn beside(app: &App, server: Server, user: User) -> Vec<String> {
       .iter()
       .map(Rendered::text)
       .collect()
+}
+
+/// What the host can draw at `spot` without asking the plugin.
+fn published(
+   spot: Decoration,
+   guild: u64,
+   user: u64,
+   crown: Option<bool>,
+) -> Option<Vec<Rendered>> {
+   Some(decorations::published(spot, guild, user, crown)?.labels)
 }
 
 /// Discord can paint both rows before it has a member to put in SQLite.

@@ -33,6 +33,7 @@ use phoenix_runtime::{
    Glyph,
    Piece,
    Rendered,
+   wasm::decorations::Published,
 };
 use phoenix_sigs::locate::{
    message,
@@ -405,8 +406,7 @@ pub fn redecorate(message_id: Option<u64>) {
 }
 
 /// Asks again about cached messages by authors whose labels changed, whose
-/// older answers would come back once a label is evicted, or right away beside
-/// a decorator that only renders.
+/// older answers would come back once a label is evicted.
 pub fn published(members: &[(u64, u64)]) {
    for id in crate::headers::messages_by(members) {
       requeue(id);
@@ -657,9 +657,9 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
 /// workers.
 pub const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
-/// Published author labels take precedence over the worker's last answer,
-/// including when all author decorators now draw nothing.
-pub fn header_items(message_id: u64, labels: Option<Vec<Rendered>>) -> Vec<RenderedAccessory> {
+/// Published author labels take precedence over what the worker last had from
+/// the same decorators, including when those now draw nothing.
+pub fn header_items(message_id: u64, published: Option<Published>) -> Vec<RenderedAccessory> {
    let mut items: Vec<_> = CACHE
       .read()
       .ok()
@@ -670,12 +670,20 @@ pub fn header_items(message_id: u64, labels: Option<Vec<Rendered>>) -> Vec<Rende
             .shown()
             .iter()
             .filter(|item| item.header != Header::No)
-            .filter(|item| labels.is_none() || item.header != Header::Author)
+            .filter(|item| {
+               // Only a tint has no owner, and an author's alone draws nothing.
+               item.header != Header::Author
+                  || !published.as_ref().is_some_and(|published| {
+                     item
+                        .owner
+                        .is_none_or(|owner| published.answered.contains(&owner.decorator))
+                  })
+            })
             .cloned()
             .collect()
       });
-   if let Some(labels) = labels {
-      for rendered in labels {
+   if let Some(published) = published {
+      for rendered in published.labels {
          RenderedAccessory::extend_message(
             &mut items,
             Decoration::MessageAuthor,
@@ -683,8 +691,16 @@ pub fn header_items(message_id: u64, labels: Option<Vec<Rendered>>) -> Vec<Rende
             message_id,
          );
       }
-      // Match MESSAGE_PLACES when priorities tie: header, author, mark.
-      items.sort_by_key(|item| (item.priority, item.header == Header::Mark));
+      // Match MESSAGE_PLACES when priorities tie: header, author, mark, with
+      // the authors in the order their decorators registered.
+      items.sort_by_key(|item| {
+         let author = item.owner.filter(|_| item.header == Header::Author);
+         (
+            item.priority,
+            item.header == Header::Mark,
+            author.map(|owner| owner.decorator),
+         )
+      });
    }
    items
 }
@@ -1385,18 +1401,24 @@ mod tests {
    use super::*;
 
    #[test]
-   fn published_author_replaces_only_the_workers_author() {
+   fn published_author_replaces_only_its_own_decorators() {
       let id = (1 << 52) + 43;
       let cached = [
-         (Header::Piece, "header"),
-         (Header::Author, "old"),
-         (Header::Mark, "mark"),
-         (Header::No, "body"),
+         (Header::Piece, 10, "header"),
+         (Header::Author, 8, "first"),
+         (Header::Author, 9, "old"),
+         (Header::Author, 10, "last"),
+         (Header::Mark, 9, "mark"),
+         (Header::No, 9, "body"),
       ]
-      .map(|(header, text)| {
+      .map(|(header, decorator, text)| {
          RenderedAccessory {
             header,
             text: text.to_owned(),
+            owner: Some(DecorationHit {
+               decorator,
+               piece: 0,
+            }),
             ..RenderedAccessory::default()
          }
       });
@@ -1404,8 +1426,15 @@ mod tests {
          .write()
          .unwrap()
          .insert(id, CacheEntry::Pending(cached.into()));
-      let text = |labels| {
-         header_items(id, labels)
+      let text = |labels: Option<Vec<Rendered>>| {
+         let published = labels.map(|labels| {
+            Published {
+               labels,
+               answered: vec![9],
+               complete: false,
+            }
+         });
+         header_items(id, published)
             .into_iter()
             .map(|item| item.text)
             .collect::<Vec<_>>()
@@ -1421,9 +1450,11 @@ mod tests {
             icons: Vec::new(),
          }],
       };
-      assert_eq!(text(None), ["header", "old", "mark"]);
-      assert_eq!(text(Some(vec![new])), ["header", "new", "mark"]);
-      assert_eq!(text(Some(vec![])), ["header", "mark"]);
+      assert_eq!(text(None), ["header", "first", "old", "last", "mark"]);
+      assert_eq!(text(Some(vec![new])), [
+         "header", "first", "new", "last", "mark"
+      ]);
+      assert_eq!(text(Some(vec![])), ["header", "first", "last", "mark"]);
       CACHE.write().unwrap().remove(id);
    }
 

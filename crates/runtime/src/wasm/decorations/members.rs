@@ -1,5 +1,5 @@
 //! Server-scoped answers prepared by decorators before a name is painted.
-//! A miss leaves the regular per-item renderer responsible for every plugin.
+//! A miss leaves only that decorator to the regular per-item renderer.
 
 use std::{
    collections::{
@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::{
    REGISTRATIONS,
+   Registration,
    active,
 };
 use crate::{
@@ -90,36 +91,55 @@ pub(super) fn forget(decorator: &WasmDecorator, id: Option<u64>) {
    }
 }
 
-/// Some(empty) is a completed answer. Never wait on a plugin or its registry
-/// on the UI thread, or suppress another decorator which still needs render.
+/// What decorators prepared for one person's name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Published {
+   pub labels:   Vec<Rendered>,
+   /// The decorators that answered, including those without a label.
+   pub answered: Vec<u64>,
+   /// Whether no decorator still has to render.
+   pub complete: bool,
+}
+
+/// None when no decorator answered. Never wait on a plugin or its registry on
+/// the UI thread, or suppress another decorator which still needs render.
 #[must_use]
-pub fn published(
+pub fn published(at: Decoration, guild: u64, user: u64, crown: Option<bool>) -> Option<Published> {
+   if guild == 0 || !active(at) {
+      return None;
+   }
+   answers(&REGISTRATIONS.try_lock().ok()?, at, guild, user, crown)
+}
+
+fn answers(
+   registrations: &[Registration],
    at: Decoration,
    guild: u64,
    user: u64,
    crown: Option<bool>,
-) -> Option<Vec<Rendered>> {
-   if guild == 0 || !active(at) {
-      return None;
-   }
-   let registrations = REGISTRATIONS.try_lock().ok()?;
-   let mut answers = Vec::new();
-   let mut found = false;
+) -> Option<Published> {
+   let mut found = Published {
+      labels:   Vec::new(),
+      answered: Vec::new(),
+      complete: true,
+   };
    for registration in registrations
       .iter()
       .filter(|reg| reg.decorator.decoration == at)
    {
-      let (item, skip) = registration.members.values.get(&(guild, user))?;
-      found = true;
+      let Some((item, skip)) = registration.members.values.get(&(guild, user)) else {
+         found.complete = false;
+         continue;
+      };
+      found.answered.push(registration.decorator.id);
       if let Some(item) = item
          && !(*skip && crown == Some(true))
       {
-         answers.push((**item).clone());
+         found.labels.push((**item).clone());
       }
    }
-   drop(registrations);
-   answers.sort_by_key(|answer| answer.priority);
-   found.then_some(answers)
+   found.labels.sort_by_key(|label| label.priority);
+   (!found.answered.is_empty()).then_some(found)
 }
 
 // History may lack guild_id. Learn channel ownership from the gateway,
@@ -212,7 +232,6 @@ mod tests {
    use serde_json::json;
 
    use super::*;
-   use crate::wasm::decorations::Registration;
 
    #[test]
    fn bounded_members_keep_the_same_user_separate_across_guilds() {
@@ -227,25 +246,67 @@ mod tests {
       assert!(labels.values.contains_key(&(2, 1)));
    }
 
+   fn registration(id: u64, decoration: Decoration, members: Labels) -> Registration {
+      Registration {
+         decorator: WasmDecorator {
+            id,
+            plugin: "labels".into(),
+            decoration,
+            priority: 0,
+            title: String::new(),
+         },
+         session: Weak::new(),
+         tag: 0,
+         members,
+      }
+   }
+
+   #[test]
+   fn a_decorator_without_an_answer_leaves_the_others_theirs() {
+      let at = Decoration::GuildMemberName;
+      let label = Rendered {
+         priority:  0,
+         pieces:    Vec::new(),
+         tint:      None,
+         decorator: 2,
+      };
+      let mut registrations = [
+         (1, None),
+         (2, Some(Some(Arc::new(label.clone())))),
+         (3, Some(None)),
+      ]
+      .map(|(id, answer)| {
+         let mut members = Labels::default();
+         if let Some(item) = answer {
+            members.insert((1, 5), (item, false));
+         }
+         registration(id, at, members)
+      });
+      let mut published = Published {
+         labels:   vec![label],
+         answered: vec![2, 3],
+         complete: false,
+      };
+      assert_eq!(answers(&registrations, at, 1, 6, None), None);
+      assert_eq!(
+         answers(&registrations, at, 1, 5, None).as_ref(),
+         Some(&published)
+      );
+      registrations[0].members.insert((1, 5), (None, false));
+      published.answered.insert(0, 1);
+      published.complete = true;
+      assert_eq!(answers(&registrations, at, 1, 5, None), Some(published));
+   }
+
    #[test]
    fn a_forgotten_user_is_asked_about_again() {
-      let mut decorator = WasmDecorator {
-         id:         u64::MAX,
-         plugin:     "labels".into(),
-         decoration: Decoration::MessageAuthor,
-         priority:   0,
-         title:      String::new(),
-      };
       let mut members = Labels::default();
       for key in [(1, 5), (2, 5), (1, 6)] {
          members.insert(key, (None, false));
       }
-      lock(&REGISTRATIONS).push(Registration {
-         decorator: decorator.clone(),
-         session: Weak::new(),
-         tag: 0,
-         members,
-      });
+      let added = registration(u64::MAX, Decoration::MessageAuthor, members);
+      let mut decorator = added.decorator.clone();
+      lock(&REGISTRATIONS).push(added);
       let kept = || {
          lock(&REGISTRATIONS)
             .iter()

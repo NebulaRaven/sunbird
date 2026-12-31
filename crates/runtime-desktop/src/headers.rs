@@ -879,11 +879,11 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
       if message_id == accessories::current_rendering_message_id() {
          set_header(true);
       }
-      let labels = author.filter(|_| scoped).and_then(|author| {
+      let published = author.filter(|_| scoped).and_then(|author| {
          let guild = author.guild(decorations::guild_for_channel)?;
          decorations::published(Decoration::MessageAuthor, guild, author.id, None)
       });
-      drawn.extend(accessories::header_items(message_id, labels));
+      drawn.extend(accessories::header_items(message_id, published));
    }
    drawn
 }
