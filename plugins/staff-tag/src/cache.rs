@@ -28,6 +28,9 @@ use crate::{
    },
 };
 
+/// As many people as the host keeps labels for.
+const MEMBERS: usize = 16384;
+
 /// A person's permissions belong to a server, even if the same user appears in
 /// several panes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -214,10 +217,17 @@ enum Membership {
    Left,
 }
 
+struct Record {
+   membership: Membership,
+   /// When it last arrived, by [`Cache::clock`].
+   seen:       u64,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
    servers: HashMap<u64, Server>,
-   members: HashMap<Key, Membership>,
+   members: HashMap<Key, Record>,
+   clock:   u64,
    bots:    HashSet<u64>,
    authors: HashMap<u64, Key>,
 }
@@ -295,7 +305,7 @@ impl Cache {
    }
 
    fn membership(&self, key: Key) -> Option<&Membership> {
-      self.members.get(&key)
+      Some(&self.members.get(&key)?.membership)
    }
 
    /// Whether the current rank is known, which labels someone everywhere.
@@ -341,14 +351,35 @@ impl Cache {
       key
    }
 
-   /// A membership change needs to find every header still on screen.
-   /// When the index fills, drop the host's cached headers with it.
-   pub(super) fn trim_authors(&mut self) -> bool {
-      if self.authors.len() < 8192 {
-         return false;
+   /// A change needs to find every name still on screen. When an index fills,
+   /// true has the host drop what it cached from it too.
+   pub(super) fn trim(&mut self) -> bool {
+      let (authors, members) = (self.authors.len() >= 8192, self.members.len() >= MEMBERS);
+      if authors {
+         self.authors.clear();
       }
-      self.authors.clear();
-      true
+      if members {
+         // Departures go last, since a stale read could restore them.
+         let mut oldest = self
+            .members
+            .iter()
+            .map(|(&key, record)| (record.membership == Membership::Left, record.seen, key))
+            .collect::<Vec<_>>();
+         oldest.sort_unstable_by_key(|&(left, seen, _)| (left, seen));
+         oldest.truncate(oldest.len() - MEMBERS / 4 * 3);
+         for (.., key) in oldest {
+            self.members.remove(&key);
+         }
+      }
+      if authors || members {
+         let users = self
+            .keys()
+            .chain(self.authors.values().copied())
+            .map(|key| key.user)
+            .collect::<HashSet<_>>();
+         self.bots.retain(|user| users.contains(user));
+      }
+      authors || members
    }
 
    fn has_member_record(&self, key: Key) -> bool {
@@ -366,20 +397,24 @@ impl Cache {
    }
 
    fn update(&mut self, key: Key, membership: Membership) -> bool {
-      let old = self.members.get(&key);
+      self.clock += 1;
+      let seen = self.clock;
+      let Some(record) = self.members.get_mut(&key) else {
+         self.members.insert(key, Record { membership, seen });
+         return true;
+      };
+      record.seen = seen;
       // A history snapshot is only useful until a member record arrives.
       // Message ids order snapshots even when scrollback loads out of order.
-      if let Membership::History(id, _) = &membership {
-         match old {
-            None => {},
-            Some(Membership::History(previous, _)) if previous < id => {},
-            _ => return false,
-         }
-      }
-      if old == Some(&membership) {
+      if let Membership::History(id, _) = &membership
+         && !matches!(&record.membership, Membership::History(previous, _) if previous < id)
+      {
          return false;
       }
-      self.members.insert(key, membership);
+      if record.membership == membership {
+         return false;
+      }
+      record.membership = membership;
       true
    }
 
@@ -784,7 +819,7 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
             chat.invalidate(Some(id));
          }
       }
-      state.trim_headers();
+      state.trim();
    });
 }
 

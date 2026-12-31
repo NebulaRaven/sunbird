@@ -820,6 +820,53 @@ scenario!(
    }
 );
 
+scenario!(forgets_the_longest_unseen_members_of_a_huge_server, |app| {
+   let server = app.server();
+   let [oldest, departed, bot, active] = [(); 4].map(|()| app.user());
+   let guild = server.id().to_string();
+   server.role(10, 1 << 3);
+   server.set_owner(bot.id());
+   for user in [oldest, departed] {
+      server.member(user).roles(&[10]);
+      assert_eq!(beside(app, server, user), ["ADMIN"]);
+   }
+   app.gateway_json(
+      Event::GuildMemberRemove,
+      &json!({"guild_id": guild, "user": {"id": departed.id().to_string()}}).to_string(),
+   );
+   app.gateway_json(
+      Event::GuildMemberUpdate,
+      &json!({
+         "guild_id": guild, "user": {"id": bot.id().to_string(), "bot": true}, "roles": []
+      })
+      .to_string(),
+   );
+   let first = active.id() + 1;
+   let chunk = |users: std::ops::Range<u64>| {
+      let members = std::iter::once(active.id())
+         .chain(users)
+         .map(|id| json!({"user": {"id": id.to_string()}, "roles": ["10"]}))
+         .collect::<Vec<_>>();
+      app.gateway_json(
+         Event::GuildMembersChunk,
+         &json!({"guild_id": guild, "members": members}).to_string(),
+      );
+   };
+   chunk(first..first + 16_000);
+   assert_published(server, oldest, &["ADMIN"]);
+   assert_published(server, bot, &[]);
+   // Fills the plugin's index without evicting anything from the host's.
+   chunk(first + 16_000..first + 16_380);
+   assert_unpublished(server, oldest);
+   assert_published(server, active, &["ADMIN"]);
+   // An owner is known without a record, and still is a bot.
+   assert_published(server, bot, &[]);
+   assert_eq!(beside(app, server, oldest), ["ADMIN"]);
+   // The members table still has this one.
+   assert_published(server, departed, &[]);
+   assert_eq!(beside(app, server, departed), NO_TAGS);
+});
+
 scenario!(changes_the_label_and_each_display_independently, |app| {
    let server = app.server();
    let user = app.user();

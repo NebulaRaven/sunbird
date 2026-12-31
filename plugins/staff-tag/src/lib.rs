@@ -316,16 +316,9 @@ impl State {
       }
    }
 
-   fn trim_headers(&mut self) {
-      if self.drawn.len() >= 8192 {
+   fn trim(&mut self) {
+      if self.cache.trim() || self.drawn.len() >= 8192 {
          self.redraw();
-      }
-      if self.cache.trim_authors()
-         && let Some(chat) = &self.chat
-      {
-         self.drawn.clear();
-         chat.invalidate(None);
-         self.publish(self.cache.keys());
       }
    }
 
@@ -483,7 +476,7 @@ impl Plugin for StaffTag {
             state.reset();
          }
          let change = state.cache.event(tag, payload);
-         state.trim_headers();
+         state.trim();
          match change {
             Some(Changed::Members(keys)) => state.redraw_members(&keys),
             Some(Changed::Guild) => state.redraw(),
