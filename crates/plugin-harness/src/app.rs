@@ -2052,6 +2052,12 @@ impl App {
       RECORDER.lack(tweak);
    }
 
+   /// Has the client refuse decorators at `spot` from here on, and no longer at
+   /// the spot refused before.
+   pub fn lack_decoration(&self, spot: Decoration) {
+      RECORDER.lack_decoration(spot);
+   }
+
    /// The active replacement for a bundled desktop sound.
    #[must_use]
    pub fn sound(&self, name: &str) -> Option<SoundSource> {

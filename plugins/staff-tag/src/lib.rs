@@ -26,6 +26,10 @@ use sunbird::plugin::{
       current_user,
       defer,
    },
+   log::{
+      Level,
+      write,
+   },
    settings::{
       FieldKind,
       define_page,
@@ -439,14 +443,28 @@ impl Plugin for StaffTag {
       ] {
          subscriptions.push(subscribe(tag.into(), event, all)?);
       }
-      let chat = decorate(Hook::Chat.into(), Decoration::MessageAuthor.name(), 0)?;
-      let members = decorate(Hook::Members.into(), Decoration::GuildMemberName.name(), 0)?;
+      // A build can lack the hook of one place, which leaves the other.
+      let show = |tag: Hook, place: Decoration| {
+         decorate(tag.into(), place.name(), 0).inspect_err(|err| {
+            write(
+               Level::Warn,
+               &format!("{} tags are off: {err:?}", place.name()),
+            );
+         })
+      };
+      let (chat, members) = match (
+         show(Hook::Chat, Decoration::MessageAuthor),
+         show(Hook::Members, Decoration::GuildMemberName),
+      ) {
+         (Err(err), Err(_)) => return Err(err.into()),
+         (chat, members) => (chat.ok(), members.ok()),
+      };
       let options = Options::load();
       options.show_palette();
       STATE.with_borrow_mut(|state| {
          state.subscriptions = subscriptions;
-         state.chat = Some(chat);
-         state.members = Some(members);
+         state.chat = chat;
+         state.members = members;
          state.options = Some(options);
       });
       cache::prime(STATE.with_borrow(|state| state.session)).await;

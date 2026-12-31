@@ -867,6 +867,25 @@ scenario!(forgets_the_longest_unseen_members_of_a_huge_server, |app| {
    assert_eq!(beside(app, server, departed), NO_TAGS);
 });
 
+scenario!(keeps_one_place_when_the_client_lacks_the_other, |app| {
+   let server = app.server();
+   let user = app.user();
+   server.set_owner(user.id());
+   for (lacking, names, headers) in [
+      (Decoration::MessageAuthor, vec!["OWNER"], vec![]),
+      (Decoration::GuildMemberName, vec![], vec!["OWNER"]),
+   ] {
+      app.lack_decoration(lacking);
+      app.restart();
+      app.gateway(
+         Event::MessageCreate,
+         &Message::new(900).by(user.id()).in_server(server),
+      );
+      assert_eq!(beside(app, server, user), names, "without {lacking:?}");
+      assert_eq!(chat(app, 900), headers, "without {lacking:?}");
+   }
+});
+
 scenario!(changes_the_label_and_each_display_independently, |app| {
    let server = app.server();
    let user = app.user();

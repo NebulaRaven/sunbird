@@ -156,6 +156,8 @@ struct State {
    tweaks:   Vec<(u64, Tweak)>,
    /// A tweak this client's build turned out to lack.
    lacks:    Option<Tweak>,
+   /// A decoration it turned out to lack.
+   undrawn:  Option<Decoration>,
    /// The parts of Discord the plugins keep hidden, by the host's id.
    hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
@@ -353,6 +355,7 @@ impl Recorder {
             file:     None,
             tweaks:   Vec::new(),
             lacks:    None,
+            undrawn:  None,
             hidden:   Vec::new(),
             web:          Vec::new(),
             voice_status: BTreeMap::new(),
@@ -385,6 +388,10 @@ impl Recorder {
 
    pub fn lack(&self, tweak: Tweak) {
       self.with(|state| state.lacks = Some(tweak));
+   }
+
+   pub fn lack_decoration(&self, spot: Decoration) {
+      self.with(|state| state.undrawn = Some(spot));
    }
 
    pub fn on_query(&self, deliveries: [Delivery; 2]) {
@@ -1258,6 +1265,9 @@ impl Platform for Recorder {
 
    fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
       self.with(|state| {
+         if state.undrawn == Some(decoration) {
+            return Err(UiRefusal::NotFoundInThisBuild);
+         }
          match (decoration, state.host) {
             (Decoration::MessageAuthor, host) => host.desktop_ui(),
             (Decoration::GuildMemberName, Host::Windows)
