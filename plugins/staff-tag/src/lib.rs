@@ -412,7 +412,7 @@ struct StaffTag;
    platform: "windows-x86_64",
    description: "Shows server owners, administrators and moderators in chat and the member list",
    version: "0.1.0",
-   min_sunbird: "2026.12.26.1101",
+   min_sunbird: "2026.12.31.0136",
    author: "NebulaRaven",
 )]
 impl Plugin for StaffTag {
