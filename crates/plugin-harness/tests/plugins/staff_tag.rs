@@ -589,6 +589,27 @@ scenario!(
    }
 );
 
+scenario!(
+   shows_a_tag_when_a_message_is_drawn_before_its_author_is_known,
+   |app| {
+      let server = app.server();
+      let user = app.user();
+      server.role(10, 1 << 3);
+      server.member(user).roles(&[10]);
+      assert_eq!(beside(app, server, user), ["ADMIN"]);
+      for (id, event) in [(900, Event::MessageCreate), (901, Event::MessageUpdate)] {
+         assert_eq!(
+            phoenix_runtime::wasm_decorate(Decoration::MessageAuthor, id),
+            []
+         );
+         // It says nothing about the member that isn't known already.
+         app.gateway(event, &Message::new(id).by(user.id()).in_server(server));
+         assert!(app.requested_redraw(Decoration::MessageAuthor, id));
+         assert_eq!(chat(app, id), ["ADMIN"]);
+      }
+   }
+);
+
 scenario!(picks_the_highest_permission_across_roles, |app| {
    let server = app.server();
    server.role(10, 1 << 3);

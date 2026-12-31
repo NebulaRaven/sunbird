@@ -817,12 +817,8 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
       }
       state.redraw_members(changed);
       for target in unresolved {
-         if let Target::Message(id) = target
-            && state.cache.answers(target)
-            && state.drawn.remove(&id)
-            && let Some(chat) = &state.chat
-         {
-            chat.invalidate(Some(id));
+         if let Target::Message(id) = target {
+            state.redraw_answered(id);
          }
       }
       state.trim();

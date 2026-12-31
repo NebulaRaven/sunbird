@@ -362,6 +362,16 @@ impl State {
       });
    }
 
+   /// Draws message `id` again if it was drawn and has an answer by now.
+   fn redraw_answered(&mut self, id: u64) {
+      if self.cache.answers(Target::Message(id))
+         && self.drawn.remove(&id)
+         && let Some(chat) = &self.chat
+      {
+         chat.invalidate(Some(id));
+      }
+   }
+
    fn reset(&mut self) {
       self.session = self.session.wrapping_add(1);
       self.pending.clear();
@@ -499,12 +509,20 @@ impl Plugin for StaffTag {
          if matches!(tag, Hook::Ready) {
             state.reset();
          }
+         // A message can be drawn before anything says who wrote it.
+         let unsigned = payload.id().filter(|&id| {
+            matches!(tag, Hook::Message | Hook::Edit)
+               && state.cache.key(Target::Message(id)).is_none()
+         });
          let change = state.cache.event(tag, payload);
          state.trim();
          match change {
             Some(Changed::Guild) => state.redraw(),
             Some(Changed::Members(keys)) => state.redraw_members(keys),
             None => state.redraw_members(HashSet::new()),
+         }
+         if let Some(id) = unsigned {
+            state.redraw_answered(id);
          }
          state.session
       });
