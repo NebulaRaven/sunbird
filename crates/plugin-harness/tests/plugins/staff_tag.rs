@@ -179,18 +179,25 @@ scenario!(
    }
 );
 
-scenario!(reads_member_roles_from_a_drawn_history_message, |app| {
+scenario!(old_roles_only_label_messages_up_to_their_own, |app| {
    let server = app.server();
    let user = app.user();
    server.role(10, 1 << 3);
-   app.draw_message(
-      &Message::new(900)
-         .by(user.id())
-         .in_channel(server.channel().open().id())
-         .with_member_roles(&[10]),
-   );
+   let channel = server.channel().open().id();
+   let message = |id| Message::new(id).by(user.id()).in_channel(channel);
+   app.draw_message(&message(900).with_member_roles(&[10]));
    assert_eq!(chat(app, 900), ["ADMIN"]);
+   app.draw_message(&message(899));
+   assert_eq!(chat(app, 899), ["ADMIN"]);
+   app.draw_message(&message(901));
+   assert_eq!(chat(app, 901), NO_TAGS);
+   assert_eq!(beside(app, server, user), NO_TAGS);
+   assert_unpublished(server, user);
+
+   server.member(user).roles(&[10]);
    assert_eq!(beside(app, server, user), ["ADMIN"]);
+   assert_eq!(chat(app, 901), ["ADMIN"]);
+   assert_published(server, user, &["ADMIN"]);
 });
 
 scenario!(uses_initial_permissions_on_the_first_draw, |app| {
@@ -364,7 +371,8 @@ scenario!(fills_known_authors_from_late_drawn_roles, |app| {
    app.wait_until("late roles on a known author", |app| {
       app.requested_redraw(Decoration::MessageAuthor, 900)
    });
-   assert_late_admin(app, server, user);
+   assert_eq!(chat(app, 900), ["ADMIN"]);
+   assert_eq!(beside(app, server, user), NO_TAGS);
 });
 
 scenario!(rechecks_member_rows_written_several_seconds_late, |app| {
@@ -381,7 +389,7 @@ scenario!(rechecks_member_rows_written_several_seconds_late, |app| {
 });
 
 scenario!(
-   fills_missing_members_from_cached_roles_in_the_same_guild,
+   fills_missing_roles_from_cached_messages_in_the_same_guild,
    |app| {
       let (server, other) = (app.server(), app.server());
       let (first, second) = (app.user(), app.user());
@@ -402,12 +410,11 @@ scenario!(
          phoenix_runtime::wasm_decorate(Decoration::MessageAuthor, 900),
          []
       );
-      app.wait_until("a cached message fills the missing member", |app| {
-         app.requested_redraw(Decoration::GuildMemberName, second.id())
+      app.wait_until("a cached message fills the missing roles", |app| {
+         app.requested_redraw(Decoration::MessageAuthor, 900)
       });
-      assert!(app.requested_redraw(Decoration::MessageAuthor, 900));
-      assert_eq!(beside(app, server, second), ["MOD"]);
       assert_eq!(chat(app, 900), ["MOD"]);
+      assert_eq!(beside(app, server, second), NO_TAGS);
       assert_eq!(app.raw_requests(), []);
    }
 );
@@ -432,15 +439,21 @@ scenario!(
       app.cache_message(&message(904, revoked, &[10]).in_server(server));
       app.cache_message(&message(905, revoked, &[]));
 
-      for user in [admin, revoked] {
+      // The drawn messages carry no roles of their own.
+      for (id, user) in [(898, admin), (899, revoked)] {
+         app.cache_message(&Message::new(id).by(user.id()).in_channel(channel));
          assert_eq!(
-            phoenix_runtime::wasm_decorate_member(server.id(), user.id(), None),
+            phoenix_runtime::wasm_decorate(Decoration::MessageAuthor, id),
             []
          );
       }
-      app.wait_until("cached member roles", |app| app.message_queries() > 0);
-      assert_eq!(beside(app, server, admin), ["ADMIN"]);
-      assert_eq!(beside(app, server, revoked), NO_TAGS);
+      app.wait_until("cached member roles", |app| {
+         [898, 899]
+            .iter()
+            .all(|&id| app.requested_redraw(Decoration::MessageAuthor, id))
+      });
+      assert_eq!(chat(app, 898), ["ADMIN"]);
+      assert_eq!(chat(app, 899), NO_TAGS);
       assert_eq!(app.raw_requests(), []);
    }
 );
@@ -464,7 +477,7 @@ scenario!(
       assert_eq!(draw(900, &[10]), ["ADMIN"]);
       assert_eq!(draw(902, &[11]), ["MOD"]);
       assert_eq!(draw(901, &[10]), ["MOD"]);
-      assert_eq!(beside(app, server, user), ["MOD"]);
+      assert_eq!(beside(app, server, user), NO_TAGS);
       server.member(user).roles(&[]);
       assert_eq!(draw(903, &[10]), NO_TAGS);
       assert_eq!(beside(app, server, user), NO_TAGS);

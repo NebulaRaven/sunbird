@@ -30,7 +30,11 @@ use crate::{
 
 /// A person's permissions belong to a server, even if the same user appears in
 /// several panes.
-pub(super) type Key = (u64, u64);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Key {
+   pub guild: u64,
+   pub user:  u64,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Rank {
@@ -54,7 +58,7 @@ struct Server {
 }
 
 impl Server {
-   fn rank(&self, guild: u64, user: u64, member: Option<&Membership>) -> Option<Rank> {
+   fn rank(&self, Key { guild, user }: Key, member: Option<&Membership>) -> Option<Rank> {
       const ADMINISTRATOR: u64 = 1 << 3;
       const MANAGE_CHANNELS_SERVER_ROLES: u64 = (1 << 4) | (1 << 5) | (1 << 28);
       const KICK_BAN_MANAGE_MESSAGES_TIMEOUT: u64 = (1 << 1) | (1 << 2) | (1 << 13) | (1 << 40);
@@ -205,6 +209,7 @@ impl Guild {
 #[derive(PartialEq, Eq)]
 enum Membership {
    Roles(Vec<u64>),
+   /// What a message carried, so nothing later than that message's id.
    History(u64, Vec<u64>),
    Left,
 }
@@ -220,14 +225,17 @@ pub(super) struct Cache {
 impl Cache {
    pub(super) fn keys(&self) -> impl Iterator<Item = Key> + '_ {
       let owners = self.servers.iter().filter_map(|(&guild, server)| {
-         let key = (guild, server.owner?);
+         let key = Key {
+            guild,
+            user: server.owner?,
+         };
          (!self.members.contains_key(&key)).then_some(key)
       });
       self.members.keys().copied().chain(owners)
    }
 
    fn guild_keys(&self, guild: u64) -> HashSet<Key> {
-      self.keys().filter(|key| key.0 == guild).collect()
+      self.keys().filter(|key| key.guild == guild).collect()
    }
 
    fn guild(&mut self, mut guild: Guild, initial: bool) -> Option<Changed> {
@@ -241,7 +249,10 @@ impl Cache {
       let former = server.owner;
       if let Some(owner) = update.owner {
          server.owner = Some(owner);
-         changed.insert((id, owner));
+         changed.insert(Key {
+            guild: id,
+            user:  owner,
+         });
       }
       let refresh = update.loaded && (!server.loaded || server.permissions != update.permissions);
       if refresh {
@@ -283,21 +294,46 @@ impl Cache {
       self.bots.contains(&user)
    }
 
+   fn membership(&self, key: Key) -> Option<&Membership> {
+      self.members.get(&key)
+   }
+
+   /// Whether the current rank is known, which labels someone everywhere.
    pub(super) fn known(&self, key: Key) -> bool {
-      self.servers.get(&key.0).is_some_and(|server| {
-         server.owner == Some(key.1) || (server.loaded && self.members.contains_key(&key))
+      self.servers.get(&key.guild).is_some_and(|server| {
+         server.owner == Some(key.user) || (server.loaded && self.has_member_record(key))
       })
+   }
+
+   /// Whether `target` can be labeled. The roles an old message carried say
+   /// nothing about who holds them now, so they only label their author's
+   /// messages up to that one.
+   pub(super) fn answers(&self, target: Target) -> bool {
+      let Some(key) = self.key(target) else {
+         return false;
+      };
+      self.known(key)
+         || matches!(
+            (target, self.membership(key)),
+            (Target::Message(id), Some(&Membership::History(last, _))) if id <= last
+         ) && self
+            .servers
+            .get(&key.guild)
+            .is_some_and(|server| server.loaded)
    }
 
    pub(super) fn rank(&self, key: Key) -> Option<Rank> {
       self
          .servers
-         .get(&key.0)?
-         .rank(key.0, key.1, self.members.get(&key))
+         .get(&key.guild)?
+         .rank(key, self.membership(key))
    }
 
    fn author(&mut self, id: u64, guild: u64, user: User) -> Key {
-      let key = (guild, user.id);
+      let key = Key {
+         guild,
+         user: user.id,
+      };
       if user.bot {
          self.bots.insert(user.id);
       }
@@ -317,7 +353,7 @@ impl Cache {
 
    fn has_member_record(&self, key: Key) -> bool {
       matches!(
-         self.members.get(&key),
+         self.membership(key),
          Some(Membership::Roles(_) | Membership::Left)
       )
    }
@@ -326,8 +362,7 @@ impl Cache {
       let Some(key) = self.key(target) else {
          return true;
       };
-      key.0 != 0
-         && (!self.known(key) || matches!(self.members.get(&key), Some(Membership::History(..))))
+      key.guild != 0 && !self.known(key)
    }
 
    fn update(&mut self, key: Key, membership: Membership) -> bool {
@@ -357,7 +392,7 @@ impl Cache {
          .as_ref()
          .map(|user| user.id)
          .or(member.user_id)?;
-      let key = (guild, user);
+      let key = Key { guild, user };
       let new_bot = member.user.is_some_and(|user| user.bot) && self.bots.insert(user);
       let membership = if removed {
          Membership::Left
@@ -382,9 +417,8 @@ impl Cache {
             let message = Message::from_json(value)?;
             let id = payload.id()?;
             let guild = message.guild_id?;
-            let key = (guild, message.author.id);
-            let new_bot = message.author.bot && !self.is_bot(key.1);
-            self.author(id, guild, message.author);
+            let new_bot = message.author.bot && !self.is_bot(message.author.id);
+            let key = self.author(id, guild, message.author);
             let Some(roles) = message.member.and_then(|member| member.roles) else {
                return new_bot.then(|| Changed::Members(HashSet::from([key])));
             };
@@ -497,7 +531,7 @@ pub(super) async fn prime(session: u64) {
          let keys = state
             .cache
             .keys()
-            .filter(|key| loaded.contains(&key.0))
+            .filter(|key| loaded.contains(&key.guild))
             .collect();
          state.redraw_members(&keys);
       }
@@ -529,7 +563,7 @@ async fn read_members(keys: &[Key], session: u64, changed: &mut HashSet<Key>) {
    );
    let args = keys
       .iter()
-      .map(|(guild, user)| format!("{guild:020}:{user:020}"))
+      .map(|Key { guild, user }| format!("{guild:020}:{user:020}"))
       .collect();
    let found = rows(&query, args).await;
    STATE.with_borrow_mut(|state| {
@@ -549,7 +583,7 @@ async fn read_members(keys: &[Key], session: u64, changed: &mut HashSet<Key>) {
             if matches!(bot, Cell::Integer(1)) || member.user.is_some_and(|user| user.bot) {
                state.cache.bots.insert(user);
             }
-            let key = (guild, user);
+            let key = Key { guild, user };
             if let Some(roles) = member.roles
                && !state.cache.has_member_record(key)
                && state.cache.update(key, Membership::Roles(roles))
@@ -611,7 +645,7 @@ async fn read_snapshots(keys: &[Key], session: u64, changed: &mut HashSet<Key>) 
    );
    let args = keys
       .iter()
-      .flat_map(|(guild, user)| [guild.to_string(), user.to_string()])
+      .flat_map(|Key { guild, user }| [guild.to_string(), user.to_string()])
       .collect();
    let found = rows(&query, args).await;
    STATE.with_borrow_mut(|state| {
@@ -635,7 +669,7 @@ async fn read_snapshots(keys: &[Key], session: u64, changed: &mut HashSet<Key>) 
             id.parse(),
             Vec::<u64>::parse(roles),
          ) {
-            let key = (guild, user);
+            let key = Key { guild, user };
             if matches!(bot, Cell::Integer(1)) {
                state.cache.bots.insert(user);
             }
@@ -657,12 +691,12 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
          return;
       }
       if let Some(key) = STATE.with_borrow(|state| state.cache.key(target)) {
-         if key.0 == 0 {
+         if key.guild == 0 {
             continue;
          }
          // An earlier batch may have finished loading this guild after
          // render returned empty but before this batch started.
-         if !retry || !STATE.with_borrow(|state| state.cache.known(key)) {
+         if !retry || !STATE.with_borrow(|state| state.cache.answers(target)) {
             unresolved.push(target);
          }
          keys.insert(key);
@@ -671,15 +705,15 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
          if let Target::Message(id) = target
             && !STATE.with_borrow(|state| state.cache.has_member_record(key))
             && let Some(message) = drawn_message(id).and_then(|m| Message::from_json(m.json()))
-            && message.author.id == key.1
-            && message.guild_id.is_none_or(|guild| guild == key.0)
+            && message.author.id == key.user
+            && message.guild_id.is_none_or(|guild| guild == key.guild)
             && let Some(roles) = message.member.and_then(|member| member.roles)
          {
             history.push((id, key, roles));
          }
       } else if let Target::Message(id) = target
          && let Some((key, roles)) = read_author(id, session, &mut channels).await
-         && key.0 != 0
+         && key.guild != 0
       {
          unresolved.push(target);
          keys.insert(key);
@@ -692,7 +726,7 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
    let (servers, members) = STATE.with_borrow(|state| {
       let servers = keys
          .iter()
-         .map(|key| key.0)
+         .map(|key| key.guild)
          .filter(|id| {
             !state
                .cache
@@ -715,12 +749,16 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
       read_members(chunk, session, &mut changed).await;
    }
    if retry {
+      // The member list has no use for old roles.
       let missing = STATE.with_borrow(|state| {
-         members
-            .into_iter()
-            .filter(|&key| !state.cache.has_member_record(key))
-            .collect::<Vec<_>>()
+         pending
+            .iter()
+            .filter(|target| matches!(target, Target::Message(_)))
+            .filter_map(|&target| state.cache.key(target))
+            .filter(|&key| key.guild != 0 && !state.cache.has_member_record(key))
+            .collect::<HashSet<_>>()
       });
+      let missing = Vec::from_iter(missing);
       for chunk in missing.chunks(400) {
          read_snapshots(chunk, session, &mut changed).await;
       }
@@ -739,10 +777,7 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
       state.redraw_members(&changed);
       for target in unresolved {
          if let Target::Message(id) = target
-            && state
-               .cache
-               .key(target)
-               .is_some_and(|key| state.cache.known(key))
+            && state.cache.answers(target)
             && state.drawn.remove(&id)
             && let Some(chat) = &state.chat
          {

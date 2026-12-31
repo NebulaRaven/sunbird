@@ -269,7 +269,8 @@ thread_local! {
 
 impl State {
    fn visible(&self, options: &Options, key: Key, me: Option<u64>) -> Option<Rank> {
-      if (options.hide_self && me == Some(key.1)) || (options.hide_bots && self.cache.is_bot(key.1))
+      if (options.hide_self && me == Some(key.user))
+         || (options.hide_bots && self.cache.is_bot(key.user))
       {
          return None;
       }
@@ -284,10 +285,10 @@ impl State {
       };
       let me = options.hide_self.then(current_user).flatten();
       let mut groups = HashMap::<(u64, Option<Rank>), Vec<u64>>::new();
-      for key @ (guild, user) in keys {
-         if guild != 0 && self.cache.known(key) {
+      for key in keys {
+         if key.guild != 0 && self.cache.known(key) {
             let rank = self.visible(options, key, me);
-            groups.entry((guild, rank)).or_default().push(user);
+            groups.entry((key.guild, rank)).or_default().push(key.user);
          }
       }
       if groups.is_empty() {
@@ -374,18 +375,22 @@ impl State {
          Hook::Chat if options.chat => (Target::Message(id), None),
          Hook::Members if options.members => {
             let member = render_member()?;
-            (Target::Member((member.guild, id)), member.owner_crown)
+            let key = Key {
+               guild: member.guild,
+               user:  id,
+            };
+            (Target::Member(key), member.owner_crown)
          },
          _ => return None,
       };
       if let Target::Message(id) = target {
          self.drawn.insert(id);
       }
-      if let Some(key @ (guild, _)) = self.cache.key(target) {
-         if guild == 0 {
+      if let Some(key) = self.cache.key(target) {
+         if key.guild == 0 {
             return None;
          }
-         if self.cache.known(key) {
+         if self.cache.answers(target) {
             let rank =
                self.visible(options, key, options.hide_self.then(current_user).flatten())?;
             if options.icon_mode && owner_crown == Some(true) && matches!(rank, Rank::Owner) {
