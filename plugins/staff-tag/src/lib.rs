@@ -328,13 +328,19 @@ impl State {
 
    fn redraw(&mut self) {
       self.drawn.clear();
+      self.cache.new_bots.clear();
       for decorator in [&self.chat, &self.members].into_iter().flatten() {
          decorator.invalidate(None);
       }
       self.publish(self.cache.keys());
    }
 
-   fn redraw_members(&mut self, keys: &HashSet<Key>) {
+   fn redraw_members(&mut self, mut keys: HashSet<Key>) {
+      // Any server can be the one to say that someone is a bot.
+      let bots = std::mem::take(&mut self.cache.new_bots);
+      if !bots.is_empty() {
+         keys.extend(self.cache.keys().filter(|key| bots.contains(&key.user)));
+      }
       if keys.is_empty() {
          return;
       }
@@ -496,9 +502,9 @@ impl Plugin for StaffTag {
          let change = state.cache.event(tag, payload);
          state.trim();
          match change {
-            Some(Changed::Members(keys)) => state.redraw_members(&keys),
             Some(Changed::Guild) => state.redraw(),
-            None => {},
+            Some(Changed::Members(keys)) => state.redraw_members(keys),
+            None => state.redraw_members(HashSet::new()),
          }
          state.session
       });

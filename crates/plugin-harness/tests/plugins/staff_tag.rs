@@ -1023,6 +1023,38 @@ scenario!(
    }
 );
 
+scenario!(hides_a_bot_in_every_server_once_one_tells, |app| {
+   let (server, other) = (app.server(), app.server());
+   server.role(10, 1 << 3);
+   for (id, cached) in [(900, false), (902, true)] {
+      let bot = app.user();
+      app.gateway_json(
+         Event::GuildMembersChunk,
+         &json!({"guild_id": server.id().to_string(), "members": [
+            {"user_id": bot.id().to_string(), "roles": ["10"]}
+         ]})
+         .to_string(),
+      );
+      app.gateway(
+         Event::MessageCreate,
+         &Message::new(id).by(bot.id()).in_server(server),
+      );
+      assert_published(server, bot, &["ADMIN"]);
+      assert_eq!(chat(app, id), ["ADMIN"]);
+
+      let elsewhere = Message::new(id + 1).by_bot(bot.id()).in_server(other);
+      if cached {
+         app.cache_message(&elsewhere);
+         assert_eq!(chat(app, id + 1), NO_TAGS);
+      } else {
+         app.gateway(Event::MessageCreate, &elsewhere);
+      }
+      assert_published(server, bot, &[]);
+      assert!(app.requested_redraw(Decoration::MessageAuthor, id));
+      assert_eq!(chat(app, id), NO_TAGS);
+   }
+});
+
 scenario!(hides_bots_and_the_account_when_asked, |app| {
    let server = app.server();
    server.set_owner(app.me());

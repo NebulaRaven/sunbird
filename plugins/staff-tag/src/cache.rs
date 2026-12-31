@@ -225,11 +225,13 @@ struct Record {
 
 #[derive(Default)]
 pub(super) struct Cache {
-   servers: HashMap<u64, Server>,
-   members: HashMap<Key, Record>,
-   clock:   u64,
-   bots:    HashSet<u64>,
-   authors: HashMap<u64, Key>,
+   servers:      HashMap<u64, Server>,
+   members:      HashMap<Key, Record>,
+   clock:        u64,
+   bots:         HashSet<u64>,
+   /// Those met since the last redraw, which may have a tag to hide.
+   pub new_bots: HashSet<u64>,
+   authors:      HashMap<u64, Key>,
 }
 
 impl Cache {
@@ -304,6 +306,12 @@ impl Cache {
       self.bots.contains(&user)
    }
 
+   fn mark_bot(&mut self, user: u64) {
+      if self.bots.insert(user) {
+         self.new_bots.insert(user);
+      }
+   }
+
    fn membership(&self, key: Key) -> Option<&Membership> {
       Some(&self.members.get(&key)?.membership)
    }
@@ -345,7 +353,7 @@ impl Cache {
          user: user.id,
       };
       if user.bot {
-         self.bots.insert(user.id);
+         self.mark_bot(user.id);
       }
       self.authors.insert(id, key);
       key
@@ -428,15 +436,15 @@ impl Cache {
          .map(|user| user.id)
          .or(member.user_id)?;
       let key = Key { guild, user };
-      let new_bot = member.user.is_some_and(|user| user.bot) && self.bots.insert(user);
+      if member.user.is_some_and(|user| user.bot) {
+         self.mark_bot(user);
+      }
       let membership = if removed {
          Membership::Left
-      } else if let Some(roles) = member.roles {
-         Membership::Roles(roles)
       } else {
-         return new_bot.then_some(key);
+         Membership::Roles(member.roles?)
       };
-      (self.update(key, membership) || new_bot).then_some(key)
+      self.update(key, membership).then_some(key)
    }
 
    pub(super) fn event(&mut self, tag: Hook, payload: &Payload) -> Option<Changed> {
@@ -452,17 +460,15 @@ impl Cache {
             let message = Message::from_json(value)?;
             let id = payload.id()?;
             let guild = message.guild_id?;
-            let new_bot = message.author.bot && !self.is_bot(message.author.id);
             let key = self.author(id, guild, message.author);
-            let Some(roles) = message.member.and_then(|member| member.roles) else {
-               return new_bot.then(|| Changed::Members(HashSet::from([key])));
-            };
+            let roles = message.member?.roles?;
             let membership = if matches!(tag, Hook::Edit) {
                Membership::History(id, roles)
             } else {
                Membership::Roles(roles)
             };
-            (self.update(key, membership) || new_bot)
+            self
+               .update(key, membership)
                .then(|| Changed::Members(HashSet::from([key])))
          },
          Hook::Member | Hook::Remove => {
@@ -568,7 +574,7 @@ pub(super) async fn prime(session: u64) {
             .keys()
             .filter(|key| loaded.contains(&key.guild))
             .collect();
-         state.redraw_members(&keys);
+         state.redraw_members(keys);
       }
    });
 }
@@ -584,7 +590,7 @@ pub(super) async fn prime_guild(session: u64, guild: u64) {
       STATE.with_borrow_mut(|state| {
          if state.session == session && state.cache.fill_server(guild, found) {
             let keys = state.cache.guild_keys(guild);
-            state.redraw_members(&keys);
+            state.redraw_members(keys);
          }
       });
    }
@@ -616,7 +622,7 @@ async fn read_members(keys: &[Key], session: u64, changed: &mut HashSet<Key>) {
             (guild.parse(), user.parse(), Member::parse(text))
          {
             if matches!(bot, Cell::Integer(1)) || member.user.is_some_and(|user| user.bot) {
-               state.cache.bots.insert(user);
+               state.cache.mark_bot(user);
             }
             let key = Key { guild, user };
             if let Some(roles) = member.roles
@@ -706,7 +712,7 @@ async fn read_snapshots(keys: &[Key], session: u64, changed: &mut HashSet<Key>) 
          ) {
             let key = Key { guild, user };
             if matches!(bot, Cell::Integer(1)) {
-               state.cache.bots.insert(user);
+               state.cache.mark_bot(user);
             }
             if state.cache.update(key, Membership::History(id, roles)) {
                changed.insert(key);
@@ -809,7 +815,7 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
             changed.insert(key);
          }
       }
-      state.redraw_members(&changed);
+      state.redraw_members(changed);
       for target in unresolved {
          if let Target::Message(id) = target
             && state.cache.answers(target)

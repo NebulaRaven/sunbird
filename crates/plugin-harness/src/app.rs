@@ -1246,6 +1246,12 @@ impl Message {
    }
 
    #[must_use]
+   pub fn by_bot(mut self, user: u64) -> Self {
+      self.author.bot = true;
+      self.by(user)
+   }
+
+   #[must_use]
    pub fn in_server(mut self, server: Server) -> Self {
       self.guild_id = Some(server.0.to_string());
       self
