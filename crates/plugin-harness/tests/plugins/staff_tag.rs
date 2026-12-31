@@ -42,6 +42,26 @@ fn published(
    Some(decorations::published(spot, guild, user, crown)?.labels)
 }
 
+/// The labels the host holds for `user`, none being an answer as well.
+fn assert_published(server: Server, user: User, tags: &[&str]) {
+   for spot in [Decoration::GuildMemberName, Decoration::MessageAuthor] {
+      let labels = published(spot, server.id(), user.id(), None).expect("prepared");
+      let labels = labels.iter().map(Rendered::text).collect::<Vec<_>>();
+      assert_eq!(labels, tags, "{spot:?}");
+   }
+}
+
+/// Leaves `user` to be asked about, which is not the same as having no label.
+fn assert_unpublished(server: Server, user: User) {
+   for spot in [Decoration::GuildMemberName, Decoration::MessageAuthor] {
+      assert_eq!(
+         published(spot, server.id(), user.id(), None),
+         None,
+         "{spot:?}"
+      );
+   }
+}
+
 /// Discord can paint both rows before it has a member to put in SQLite.
 fn draw_without_member(app: &App, server: Server, user: User) {
    app.gateway(
@@ -56,8 +76,8 @@ fn draw_without_member(app: &App, server: Server, user: User) {
       phoenix_runtime::wasm_decorate_member(server.id(), user.id(), None),
       []
    );
-   // Let the initial reads settle before supplying more data.
-   app.elapse(std::time::Duration::from_secs(2));
+   // Only a retry reads the messages table, once the initial reads are done.
+   app.wait_until("a retry without a member", |app| app.message_queries() > 0);
    assert!(!app.requested_redraw(Decoration::MessageAuthor, 900));
    assert!(!app.requested_redraw(Decoration::GuildMemberName, user.id()));
 }
@@ -127,6 +147,7 @@ scenario!(updates_visible_rows_as_the_member_list_streams_in, |app| {
       &json!({"guild_id": guild, "ops": [{"op": "UPDATE", "index": 1, "item": member(&[])}]})
          .to_string(),
    );
+   assert_published(server, user, &[]);
    assert_eq!(chat(app, 900), NO_TAGS);
    assert_eq!(beside(app, server, user), NO_TAGS);
 });
@@ -351,6 +372,7 @@ scenario!(rechecks_member_rows_written_several_seconds_late, |app| {
    let user = app.user();
    server.role(10, 1 << 3);
    draw_without_member(app, server, user);
+   app.wait_until("a second retry", |app| app.message_queries() > 1);
    server.member(user).roles(&[10]);
    app.wait_until("the member store catches up", |app| {
       app.requested_redraw(Decoration::GuildMemberName, user.id())
@@ -667,18 +689,21 @@ scenario!(refreshes_both_places_when_permissions_change, |app| {
    );
    assert_eq!(chat(app, 900), ["ADMIN"]);
    assert_eq!(beside(app, server, user), ["ADMIN"]);
+   assert_published(server, user, &["ADMIN"]);
 
    let guild = server.id().to_string();
    app.gateway_json(
       Event::GuildRoleUpdate,
       &json!({"guild_id": guild, "role": {"id": "10", "permissions": "8192"}}).to_string(),
    );
+   assert_published(server, user, &["MOD"]);
    assert_eq!(chat(app, 900), ["MOD"]);
    assert_eq!(beside(app, server, user), ["MOD"]);
    app.gateway_json(
       Event::GuildMemberUpdate,
       &json!({"guild_id": guild, "user": {"id": user.id().to_string()}, "roles": []}).to_string(),
    );
+   assert_published(server, user, &[]);
    assert_eq!(chat(app, 900), NO_TAGS);
    assert_eq!(beside(app, server, user), NO_TAGS);
 });
@@ -702,6 +727,7 @@ scenario!(labels_a_new_member_once_their_role_is_created, |app| {
       Event::GuildRoleCreate,
       &json!({"guild_id": guild, "role": {"id": "10", "permissions": "8"}}).to_string(),
    );
+   assert_published(server, user, &["ADMIN"]);
    assert_eq!(chat(app, 900), ["ADMIN"]);
    assert_eq!(beside(app, server, user), ["ADMIN"]);
    assert_eq!(app.raw_requests(), []);
@@ -715,11 +741,15 @@ scenario!(moves_the_label_when_ownership_changes, |app| {
    server.member(next);
    assert_eq!(beside(app, server, former), ["OWNER"]);
    assert_eq!(beside(app, server, next), NO_TAGS);
+   assert_published(server, former, &["OWNER"]);
+   assert_published(server, next, &[]);
 
    app.gateway_json(
       Event::GuildUpdate,
       &json!({"id": server.id().to_string(), "owner_id": next.id().to_string()}).to_string(),
    );
+   assert_published(server, former, &[]);
+   assert_published(server, next, &["OWNER"]);
    assert_eq!(beside(app, server, former), NO_TAGS);
    assert_eq!(beside(app, server, next), ["OWNER"]);
 });
@@ -737,6 +767,7 @@ scenario!(
          Event::GuildRoleDelete,
          &json!({"guild_id": server.id().to_string(), "role_id": "10"}).to_string(),
       );
+      assert_published(server, user, &[]);
       assert_eq!(beside(app, server, user), NO_TAGS);
 
       // A reconnect must consult the current cache even for a previously seen
@@ -747,6 +778,7 @@ scenario!(
          Event::Ready,
          &json!({"user": {"id": app.me().to_string()}}).to_string(),
       );
+      assert_unpublished(server, user);
       assert_eq!(beside(app, server, user), ["VC MOD"]);
    }
 );
@@ -763,11 +795,13 @@ scenario!(
          &Message::new(900).by(user.id()).in_server(server),
       );
       assert_eq!(chat(app, 900), ["MOD"]);
+      assert_published(server, user, &["MOD"]);
       app.gateway_json(
          Event::GuildMemberRemove,
          &json!({"guild_id": server.id().to_string(), "user": {"id": user.id().to_string()}})
             .to_string(),
       );
+      assert_published(server, user, &[]);
       assert_eq!(chat(app, 900), NO_TAGS);
       assert_eq!(beside(app, server, user), NO_TAGS);
    }
