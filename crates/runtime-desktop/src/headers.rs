@@ -32,7 +32,10 @@ use phoenix_runtime::{
    Decoration,
    GuildMember,
    OwnerCrown,
-   wasm::decorations,
+   wasm::{
+      decorations,
+      entities::snowflake,
+   },
 };
 use phoenix_sigs::locate::{
    Frame,
@@ -688,28 +691,23 @@ impl Author {
       struct User {
          id: Id,
       }
+      /// None when it is no id.
       #[derive(serde::Deserialize)]
-      #[serde(untagged)]
-      enum Id {
-         Number(u64),
-         Text(String),
-      }
-      impl Id {
-         fn snowflake(self) -> Option<u64> {
-            match self {
-               Self::Number(id) => Some(id),
-               Self::Text(id) => id.parse().ok(),
-            }
+      #[serde(from = "serde_json::Value")]
+      struct Id(Option<u64>);
+      impl From<serde_json::Value> for Id {
+         fn from(json: serde_json::Value) -> Self {
+            Self(snowflake(&json))
          }
       }
       let message = serde_json::from_str::<Authored>(json).ok()?;
       let origin = match (message.guild_id, message.channel_id) {
-         (Some(guild), _) => guild.snowflake().map(Origin::Guild),
-         (None, Some(channel)) => channel.snowflake().map(Origin::Channel),
+         (Some(guild), _) => guild.0.map(Origin::Guild),
+         (None, Some(channel)) => channel.0.map(Origin::Channel),
          (None, None) => None,
       };
       Some(Self {
-         id: message.author.id.snowflake().filter(|&id| id != 0)?,
+         id: message.author.id.0.filter(|&id| id != 0)?,
          origin,
       })
    }
