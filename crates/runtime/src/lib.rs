@@ -111,6 +111,7 @@ pub use platform::{
    FolderAct,
    Gesture,
    Glyph,
+   GuildMember,
    HeldKeys,
    Here,
    Holding,
@@ -125,6 +126,7 @@ pub use platform::{
    MountSlot,
    Notice,
    OpenChoice,
+   OwnerCrown,
    PageEvent,
    PageKind,
    PageControl,
@@ -732,9 +734,8 @@ pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
 /// What server member decorators draw for this particular membership.
 /// Like [`wasm_decorate`], this can block and belongs on a worker.
 #[must_use]
-pub fn wasm_decorate_member(guild: u64, user: u64, owner_crown: Option<bool>) -> Vec<Rendered> {
-   let member = wasm::MemberContext { guild, owner_crown };
-   wasm::decorations::render(Decoration::GuildMemberName, user, Some(member))
+pub fn wasm_decorate_member(member: GuildMember, crown: OwnerCrown) -> Vec<Rendered> {
+   wasm::decorations::render_member(member, crown)
 }
 
 /// Non-blocking variant of [`wasm_decorate`] for UI-thread fast paths:

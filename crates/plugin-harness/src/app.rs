@@ -22,11 +22,13 @@ use phoenix_runtime::{
    DmListLayoutSpec,
    DmSectionEvent,
    Gesture,
+   GuildMember,
    HeldKeys,
    ImageLens,
    Look,
    MenuTarget,
    MountSlot,
+   OwnerCrown,
    PageEvent,
    PageKind,
    PageNode,
@@ -2716,13 +2718,17 @@ impl App {
    /// What the plugin draws beside `user` in `server`'s member list.
    #[must_use]
    pub fn member_decorations(&self, server: Server, user: User) -> Vec<Rendered> {
-      self.member_row(server, user, None)
+      self.member_row(server, user, OwnerCrown::Unknown)
    }
 
    /// What the plugin adds to a member row given Discord's own crown state.
    #[must_use]
-   pub fn member_row(&self, server: Server, user: User, owner_crown: Option<bool>) -> Vec<Rendered> {
-      self.draw_twice(|| phoenix_runtime::wasm_decorate_member(server.0, user.0, owner_crown))
+   pub fn member_row(&self, server: Server, user: User, crown: OwnerCrown) -> Vec<Rendered> {
+      let member = GuildMember {
+         guild: server.0,
+         user:  user.0,
+      };
+      self.draw_twice(|| phoenix_runtime::wasm_decorate_member(member, crown))
    }
 
    /// Whether a decorator asked the host to redraw this particular row, or

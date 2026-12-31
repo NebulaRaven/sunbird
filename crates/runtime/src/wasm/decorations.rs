@@ -18,6 +18,8 @@ use wasmtime::component::Resource;
 use crate::{
    Decoration,
    Glyph,
+   GuildMember,
+   OwnerCrown,
    Piece,
    Rendered,
    WasmDecorator,
@@ -41,16 +43,7 @@ struct Registration {
    members:   members::Labels,
 }
 
-mod members;
-pub use members::{
-   Published,
-   guild_for_channel,
-   published,
-};
-pub(super) use members::{
-   observe_channels,
-   reset_members,
-};
+pub mod members;
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
@@ -186,7 +179,7 @@ impl ui::HostDecorator for Guest {
       let batches = groups
          .into_iter()
          .map(|group| {
-            let style = group
+            let label = group
                .style
                .and_then(|style| {
                   drawing(
@@ -198,7 +191,10 @@ impl ui::HostDecorator for Guest {
                   )
                })
                .map(Arc::new);
-            (group.guild, group.users, style, group.skip_crown)
+            (group.guild, group.users, members::Prepared {
+               label,
+               skip_crown: group.skip_crown,
+            })
          })
          .collect::<Vec<_>>();
       let mut changed = Vec::new();
@@ -207,10 +203,11 @@ impl ui::HostDecorator for Guest {
          let Some(reg) = all.iter_mut().find(|reg| reg.decorator.id == decorator.id) else {
             return;
          };
-         for (guild, users, style, skip) in batches {
+         for (guild, users, prepared) in batches {
             for user in users {
-               if reg.members.insert((guild, user), (style.clone(), skip)) {
-                  changed.push((guild, user));
+               let member = GuildMember { guild, user };
+               if reg.members.insert(member, prepared.clone()) {
+                  changed.push(member);
                }
             }
          }
@@ -281,6 +278,20 @@ pub fn render(decoration: Decoration, id: u64, member: Option<ui::MemberContext>
    });
    drawn.sort_by_key(|rendered| rendered.priority);
    drawn
+}
+
+/// [`render`] for `member`'s row in their server's member list.
+#[must_use]
+pub fn render_member(member: GuildMember, crown: OwnerCrown) -> Vec<Rendered> {
+   let context = ui::MemberContext {
+      guild:       member.guild,
+      owner_crown: match crown {
+         OwnerCrown::Unknown => None,
+         OwnerCrown::Absent => Some(false),
+         OwnerCrown::Drawn => Some(true),
+      },
+   };
+   render(Decoration::GuildMemberName, member.user, Some(context))
 }
 
 /// The session and plugin tag of `decorator`, while it is registered.

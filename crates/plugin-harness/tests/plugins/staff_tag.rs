@@ -1,7 +1,9 @@
 use phoenix_runtime::{
    Decoration,
+   GuildMember,
+   OwnerCrown,
    Rendered,
-   wasm::decorations::{
+   wasm::decorations::members::{
       self,
       guild_for_channel,
    },
@@ -33,19 +35,24 @@ fn beside(app: &App, server: Server, user: User) -> Vec<String> {
 }
 
 /// What the host can draw at `spot` without asking the plugin.
-fn published(
-   spot: Decoration,
-   guild: u64,
-   user: u64,
-   crown: Option<bool>,
-) -> Option<Vec<Rendered>> {
-   Some(decorations::published(spot, guild, user, crown)?.labels)
+fn published(spot: Decoration, guild: u64, user: u64) -> Option<Vec<Rendered>> {
+   let member = GuildMember { guild, user };
+   Some(members::published(spot, member, OwnerCrown::Unknown)?.labels)
+}
+
+/// What the plugin draws beside `user` before it has read anything for them.
+fn first_drawn(server: Server, user: User) -> Vec<Rendered> {
+   let member = GuildMember {
+      guild: server.id(),
+      user:  user.id(),
+   };
+   phoenix_runtime::wasm_decorate_member(member, OwnerCrown::Unknown)
 }
 
 /// The labels the host holds for `user`, none being an answer as well.
 fn assert_published(server: Server, user: User, tags: &[&str]) {
    for spot in [Decoration::GuildMemberName, Decoration::MessageAuthor] {
-      let labels = published(spot, server.id(), user.id(), None).expect("prepared");
+      let labels = published(spot, server.id(), user.id()).expect("prepared");
       let labels = labels.iter().map(Rendered::text).collect::<Vec<_>>();
       assert_eq!(labels, tags, "{spot:?}");
    }
@@ -54,11 +61,7 @@ fn assert_published(server: Server, user: User, tags: &[&str]) {
 /// Leaves `user` to be asked about, which is not the same as having no label.
 fn assert_unpublished(server: Server, user: User) {
    for spot in [Decoration::GuildMemberName, Decoration::MessageAuthor] {
-      assert_eq!(
-         published(spot, server.id(), user.id(), None),
-         None,
-         "{spot:?}"
-      );
+      assert_eq!(published(spot, server.id(), user.id()), None, "{spot:?}");
    }
 }
 
@@ -72,10 +75,7 @@ fn draw_without_member(app: &App, server: Server, user: User) {
       phoenix_runtime::wasm_decorate(Decoration::MessageAuthor, 900),
       []
    );
-   assert_eq!(
-      phoenix_runtime::wasm_decorate_member(server.id(), user.id(), None),
-      []
-   );
+   assert_eq!(first_drawn(server, user), []);
    // Only a retry reads the messages table, once the initial reads are done.
    app.wait_until("a retry without a member", |app| app.message_queries() > 0);
    assert!(!app.requested_redraw(Decoration::MessageAuthor, 900));
@@ -105,19 +105,13 @@ scenario!(redraws_rows_first_seen_during_a_guild_read, |app| {
    // role table, but every row painted before it returns needs a redraw.
    server.role(10, 1 << 3);
    app.during_next_query(move || {
-      assert_eq!(
-         phoenix_runtime::wasm_decorate_member(server.id(), second.id(), None),
-         []
-      );
+      assert_eq!(first_drawn(server, second), []);
       assert_eq!(
          phoenix_runtime::wasm_decorate(Decoration::MessageAuthor, 900),
          []
       );
    });
-   assert_eq!(
-      phoenix_runtime::wasm_decorate_member(server.id(), first.id(), None),
-      []
-   );
+   assert_eq!(first_drawn(server, first), []);
    app.wait_until("the first member's role table", |app| {
       app.requested_redraw(Decoration::GuildMemberName, first.id())
    });
@@ -217,7 +211,7 @@ scenario!(uses_initial_permissions_on_the_first_draw, |app| {
       };
       app.gateway_json(event, &payload.to_string());
       for (user, expected) in [(admin, "ADMIN"), (owner, "OWNER")] {
-         let items = phoenix_runtime::wasm_decorate_member(server.id(), user.id(), None);
+         let items = first_drawn(server, user);
          assert_eq!(items.len(), 1, "{event:?} {expected}");
          assert_eq!(items[0].text(), expected);
       }
@@ -255,19 +249,16 @@ scenario!(publishes_a_whole_chunk_before_any_row_renders, |app| {
    assert_eq!(guild_for_channel(channel), Some(guild));
    for i in 0..1000 {
       for spot in [member, chat] {
-         let items = published(spot, guild, first + i, None).expect("prepared on receipt");
+         let items = published(spot, guild, first + i).expect("prepared on receipt");
          assert_eq!(items.len(), 1);
          assert_eq!(items[0].text(), if i % 2 == 0 { "ADMIN" } else { "MOD" });
       }
    }
-   assert!(published(chat, other.id(), first, None).is_none());
-   assert!(published(chat, 0, first, None).is_none());
+   assert!(published(chat, other.id(), first).is_none());
+   assert!(published(chat, 0, first).is_none());
    app.setting("members").switch(false);
-   assert_eq!(published(member, guild, first, None), Some(vec![]));
-   assert_eq!(
-      published(chat, guild, first, None).unwrap()[0].text(),
-      "ADMIN"
-   );
+   assert_eq!(published(member, guild, first), Some(vec![]));
+   assert_eq!(published(chat, guild, first).unwrap()[0].text(), "ADMIN");
    app.setting("members").switch(true);
    app.gateway_json(
       Event::GuildMemberUpdate,
@@ -277,14 +268,14 @@ scenario!(publishes_a_whole_chunk_before_any_row_renders, |app| {
       .to_string(),
    );
    for spot in [member, chat] {
-      assert_eq!(published(spot, guild, first, None), Some(vec![]));
+      assert_eq!(published(spot, guild, first), Some(vec![]));
       assert_eq!(
-         published(spot, guild, first + 2, None).unwrap()[0].text(),
+         published(spot, guild, first + 2).unwrap()[0].text(),
          "ADMIN"
       );
    }
    app.restart();
-   assert!(published(member, guild, first + 2, None).is_none());
+   assert!(published(member, guild, first + 2).is_none());
    assert_eq!(app.message_queries(), 0);
    assert_eq!(app.raw_requests(), []);
 });
@@ -296,18 +287,24 @@ scenario!(prepares_cached_ownership_and_roles_on_startup, |app| {
    server.role(10, 8);
    app.restart();
    let labels = |user: User, crown| {
-      published(Decoration::GuildMemberName, server.id(), user.id(), crown).expect("prepared")
+      let member = GuildMember {
+         guild: server.id(),
+         user:  user.id(),
+      };
+      members::published(Decoration::GuildMemberName, member, crown)
+         .expect("prepared")
+         .labels
    };
-   assert_eq!(labels(owner, None)[0].text(), "OWNER");
+   assert_eq!(labels(owner, OwnerCrown::Unknown)[0].text(), "OWNER");
    app.setting("iconMode").switch(true);
-   assert_eq!(labels(owner, Some(true)), []);
-   assert_eq!(labels(owner, Some(false))[0].icons().count(), 1);
+   assert_eq!(labels(owner, OwnerCrown::Drawn), []);
+   assert_eq!(labels(owner, OwnerCrown::Absent)[0].icons().count(), 1);
    let msg = Message::new(900)
       .by(admin.id())
       .in_server(server)
       .with_member_roles(&[10]);
    app.gateway(Event::MessageCreate, &msg);
-   assert_eq!(labels(admin, None)[0].text(), "ADMIN");
+   assert_eq!(labels(admin, OwnerCrown::Unknown)[0].text(), "ADMIN");
    assert_eq!(app.raw_requests(), []);
 });
 
@@ -402,10 +399,7 @@ scenario!(
       app.cache_message(&message(900, server).with_member_roles(&[10]));
       app.cache_message(&message(901, server).with_member_roles(&[11]));
       app.cache_message(&message(902, other).with_member_roles(&[]));
-      assert_eq!(
-         phoenix_runtime::wasm_decorate_member(server.id(), second.id(), None),
-         []
-      );
+      assert_eq!(first_drawn(server, second), []);
       assert_eq!(
          phoenix_runtime::wasm_decorate(Decoration::MessageAuthor, 900),
          []
@@ -695,20 +689,20 @@ scenario!(
          &Message::new(900).by(owner.id()).in_server(server),
       );
       let row = |user, crown| app.member_row(server, user, crown);
-      assert_eq!(row(owner, Some(true))[0].text(), "OWNER");
+      assert_eq!(row(owner, OwnerCrown::Drawn)[0].text(), "OWNER");
       app.setting("iconMode").switch(true);
-      assert_eq!(row(owner, Some(true)), []);
+      assert_eq!(row(owner, OwnerCrown::Drawn), []);
       assert_eq!(
          app.decorations(Decoration::MessageAuthor, 900)[0]
             .icons()
             .count(),
          1
       );
-      assert_eq!(row(admin, Some(true))[0].icons().count(), 1);
-      for crown in [Some(false), None] {
+      assert_eq!(row(admin, OwnerCrown::Drawn)[0].icons().count(), 1);
+      for crown in [OwnerCrown::Absent, OwnerCrown::Unknown] {
          assert_eq!(row(owner, crown)[0].icons().count(), 1);
       }
-      assert_eq!(row(owner, Some(true)), []);
+      assert_eq!(row(owner, OwnerCrown::Drawn), []);
    }
 );
 

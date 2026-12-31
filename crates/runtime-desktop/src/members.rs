@@ -7,10 +7,7 @@
 //! row are pointed at a detour that adds plugin decorations right after it.
 
 #[cfg(all(windows, x86_desktop))]
-mod guild;
-
-#[cfg(all(windows, x86_desktop))]
-pub use guild::GUILD_MEMBERS;
+pub mod guild;
 
 use std::{
    ffi::c_void,
@@ -28,7 +25,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::Decoration;
+use phoenix_runtime::{
+   Decoration,
+   OwnerCrown,
+};
 use phoenix_sigs::locate::{
    Frame,
    rows::{
@@ -169,8 +169,7 @@ pub static CHANNELS: Decorations = Decorations::new(Place::Channels);
 /// still selected. Only the member list can ask for that server's labels.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
-   /// Whether Discord prepared its own crown, if known for this row.
-   Member(Option<bool>),
+   Member(OwnerCrown),
    User,
 }
 
@@ -190,7 +189,7 @@ impl Row {
          None
       };
       #[cfg(all(windows, x86_desktop))]
-      if let Some(mut labels) = GUILD_MEMBERS.lookup(self, user) {
+      if let Some(mut labels) = guild::GUILD_MEMBERS.lookup(self, user) {
          if let Some(mut common) = common {
             common.append(&mut labels);
             common.sort_by_key(|item| item.priority);
@@ -734,7 +733,7 @@ fn install_name(
       match unsafe { image.hook_call(site, &island, name_child_detour as *const () as usize) } {
          Ok(_) => {
             #[cfg(all(windows, x86_desktop))]
-            GUILD_MEMBERS.installed();
+            guild::GUILD_MEMBERS.installed();
             log::info!("desktop members: hooked the member name @ {site:#x}");
          },
          Err(err) => log::warn!("desktop members: member name hook failed: {err}"),
@@ -832,7 +831,7 @@ fn install_builder(
       match unsafe { image.hook_call(site, &island, detour) } {
          Ok(_) => {
             #[cfg(all(windows, x86_desktop))]
-            GUILD_MEMBERS.installed();
+            guild::GUILD_MEMBERS.installed();
             log::info!("desktop members: hooked the member name add @ {site:#x}");
          },
          Err(err) => log::warn!("desktop members: member name add hook failed: {err}"),
@@ -863,7 +862,7 @@ fn install_node_row(image: &Image<'static>, row: rows::NodeRow) {
    match unsafe { image.hook_call(row.add, &island, node_add_detour as *const () as usize) } {
       Ok(_) => {
          #[cfg(all(windows, x86_desktop))]
-         GUILD_MEMBERS.installed();
+         guild::GUILD_MEMBERS.installed();
          log::info!(
             "desktop members: hooked the plain member name add @ {:#x}",
             row.add
@@ -886,7 +885,7 @@ unsafe extern "C" fn node_add_detour(
    };
    // SAFETY: forwards the add's own arguments.
    let row = unsafe { orig(row, name) };
-   if row.is_null() || frame.is_null() || !Row::Member(None).active() {
+   if row.is_null() || frame.is_null() || !Row::Member(OwnerCrown::Unknown).active() {
       return row;
    }
    // SAFETY: the locator found the row keeping the member's user id in this
@@ -900,7 +899,7 @@ unsafe extern "C" fn node_add_detour(
    if user_id < MIN_SNOWFLAKE {
       return row;
    }
-   match std::panic::catch_unwind(|| Row::Member(None).lookup(user_id)) {
+   match std::panic::catch_unwind(|| Row::Member(OwnerCrown::Unknown).lookup(user_id)) {
       Ok(Some(drawn)) => {
          crate::headers::append_to_node(row, drawn, ICON_SIZE, crate::headers::NameRow::Member)
       },
@@ -922,14 +921,20 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
    // SAFETY: forwards the add's own arguments.
    let row = unsafe { (orig.original)(row, parts) };
    let user_id = BUILT_FOR.replace(0);
-   if user_id < MIN_SNOWFLAKE || row.is_null() || !Row::Member(None).active() {
+   if user_id < MIN_SNOWFLAKE || row.is_null() || !Row::Member(OwnerCrown::Unknown).active() {
       return row;
    }
-   let crown = orig.owner_label.filter(|_| !frame.is_null()).map(|offset| {
+   let label = orig
+      .owner_label
+      .filter(|_| !frame.is_null())
       // SAFETY: the row initializes this byte in both branches before the
       // name and copies it to the owner child afterwards. None is 0xff.
-      unsafe { frame.add(offset).read() != u8::MAX }
-   });
+      .map(|offset| unsafe { frame.add(offset).read() });
+   let crown = match label {
+      None => OwnerCrown::Unknown,
+      Some(u8::MAX) => OwnerCrown::Absent,
+      Some(_) => OwnerCrown::Drawn,
+   };
    match std::panic::catch_unwind(|| Row::Member(crown).lookup(user_id)) {
       Ok(Some(drawn)) => {
          crate::headers::append_to_node(row, drawn, ICON_SIZE, crate::headers::NameRow::Member)
@@ -971,7 +976,7 @@ unsafe extern "C" fn name_child_detour(
    };
    // SAFETY: forwards `Div::child`'s own arguments.
    let row = unsafe { orig(out, div, child) };
-   if !Row::Member(None).active() || row.is_null() || frame.is_null() {
+   if !Row::Member(OwnerCrown::Unknown).active() || row.is_null() || frame.is_null() {
       return row;
    }
    // SAFETY: `frame` is the closure's environment, or what its decoded slot
@@ -994,7 +999,7 @@ unsafe extern "C" fn name_child_detour(
       }
       id.read_unaligned()
    };
-   append_pieces(row, Row::Member(None), user_id, 0.0);
+   append_pieces(row, Row::Member(OwnerCrown::Unknown), user_id, 0.0);
    row
 }
 

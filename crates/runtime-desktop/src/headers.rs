@@ -30,10 +30,9 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    Decoration,
-   wasm::{
-      decorations,
-      entities::snowflake,
-   },
+   GuildMember,
+   OwnerCrown,
+   wasm::decorations,
 };
 use phoenix_sigs::locate::{
    Frame,
@@ -653,11 +652,17 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
    }
 }
 
-/// Message id to author, `None` while the lookup is pending or found nothing.
-static AUTHORS: LazyLock<RwLock<BoundedCache<Option<Author>>>> =
+/// Message id to author.
+static AUTHORS: LazyLock<RwLock<BoundedCache<Lookup>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
 static RESOLVER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 const MAX_AUTHORS: usize = 8192;
+
+enum Lookup {
+   /// Also when it found nothing.
+   Pending,
+   Known(Author),
+}
 
 #[derive(Clone, Copy)]
 enum Origin {
@@ -676,26 +681,35 @@ impl Author {
       #[derive(serde::Deserialize)]
       struct Authored {
          author:     User,
-         guild_id:   Option<serde_json::Value>,
-         channel_id: Option<serde_json::Value>,
+         guild_id:   Option<Id>,
+         channel_id: Option<Id>,
       }
       #[derive(serde::Deserialize)]
       struct User {
-         id: serde_json::Value,
+         id: Id,
+      }
+      #[derive(serde::Deserialize)]
+      #[serde(untagged)]
+      enum Id {
+         Number(u64),
+         Text(String),
+      }
+      impl Id {
+         fn snowflake(self) -> Option<u64> {
+            match self {
+               Self::Number(id) => Some(id),
+               Self::Text(id) => id.parse().ok(),
+            }
+         }
       }
       let message = serde_json::from_str::<Authored>(json).ok()?;
-      let origin = match message.guild_id {
-         Some(id) => snowflake(&id).map(Origin::Guild),
-         None => {
-            message
-               .channel_id
-               .as_ref()
-               .and_then(snowflake)
-               .map(Origin::Channel)
-         },
+      let origin = match (message.guild_id, message.channel_id) {
+         (Some(guild), _) => guild.snowflake().map(Origin::Guild),
+         (None, Some(channel)) => channel.snowflake().map(Origin::Channel),
+         (None, None) => None,
       };
       Some(Self {
-         id: snowflake(&message.author.id).filter(|&id| id != 0)?,
+         id: message.author.id.snowflake().filter(|&id| id != 0)?,
          origin,
       })
    }
@@ -739,9 +753,12 @@ pub fn rendered(message_id: u64, json: Option<&str>) {
 /// [`messages_by`] misses a message whose author was forgotten, so its labels
 /// may have changed since they were drawn.
 fn learn(message_id: u64, author: Author) {
-   let known = AUTHORS
-      .write()
-      .is_ok_and(|mut map| map.insert(message_id, Some(author)).flatten().is_some());
+   let known = AUTHORS.write().is_ok_and(|mut map| {
+      matches!(
+         map.insert(message_id, Lookup::Known(author)),
+         Some(Lookup::Known(_))
+      )
+   });
    if !known {
       accessories::requeue(message_id);
    }
@@ -755,16 +772,16 @@ pub fn seen(message_id: u64) {
    }
 }
 
-/// The messages by any of `members`, each a server and a user. A message's
-/// server may not be known yet, so its author alone counts.
-pub fn messages_by(members: &[(u64, u64)]) -> Vec<u64> {
+/// The messages by any of `members`. A message's server may not be known yet,
+/// so its author alone counts.
+pub fn messages_by(members: &[GuildMember]) -> Vec<u64> {
    let users = members
       .iter()
-      .map(|&(_, user)| user)
+      .map(|member| member.user)
       .collect::<HashSet<_>>();
    AUTHORS.read().map_or_default(|map| {
       map.iter()
-         .filter(|(_, author)| author.is_some_and(|author| users.contains(&author.id)))
+         .filter(|(_, found)| matches!(found, Lookup::Known(author) if users.contains(&author.id)))
          .map(|(message, _)| message)
          .collect()
    })
@@ -772,8 +789,10 @@ pub fn messages_by(members: &[(u64, u64)]) -> Vec<u64> {
 
 /// Only unscoped name decorators can use the worker's author id alone.
 fn author_of(message_id: u64) -> Option<Author> {
-   if let Some(&author) = AUTHORS.read().ok()?.get(message_id) {
-      return author;
+   match AUTHORS.read().ok()?.get(message_id) {
+      Some(&Lookup::Known(author)) => return Some(author),
+      Some(Lookup::Pending) => return None,
+      None => {},
    }
    // An already visible message can predate the first decorator.
    if let Some(author) = crate::rows::json(message_id).and_then(|json| Author::from_json(&json)) {
@@ -787,7 +806,7 @@ fn author_of(message_id: u64) -> Option<Author> {
       if map.contains_key(message_id) {
          return false;
       }
-      map.insert(message_id, None);
+      map.insert(message_id, Lookup::Pending);
       true
    });
    if queue {
@@ -804,7 +823,7 @@ fn resolver() -> &'static mpsc::Sender<u64> {
          .spawn(move || {
             while let Ok(message_id) = rx.recv() {
                let Some(revision) = AUTHORS.read().ok().and_then(|map| {
-                  if matches!(map.get(message_id), Some(None)) {
+                  if matches!(map.get(message_id), Some(Lookup::Pending)) {
                      map.revision(message_id)
                   } else {
                      None
@@ -820,7 +839,7 @@ fn resolver() -> &'static mpsc::Sender<u64> {
                   origin: None,
                };
                let stored = AUTHORS.write().is_ok_and(|mut map| {
-                  map.replace_at(message_id, revision, Some(unscoped))
+                  map.replace_at(message_id, revision, Lookup::Known(unscoped))
                      .is_some()
                });
                if stored {
@@ -891,8 +910,11 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
          set_header(true);
       }
       let published = author.filter(|_| scoped).and_then(|author| {
-         let guild = author.guild(decorations::guild_for_channel)?;
-         decorations::published(Decoration::MessageAuthor, guild, author.id, None)
+         let member = GuildMember {
+            guild: author.guild(decorations::members::guild_for_channel)?,
+            user:  author.id,
+         };
+         decorations::members::published(Decoration::MessageAuthor, member, OwnerCrown::Unknown)
       });
       drawn.extend(accessories::header_items(message_id, published));
    }
@@ -1523,10 +1545,10 @@ mod tests {
             id:     author,
             origin: (n == 1).then_some(Origin::Guild(9)),
          };
-         AUTHORS.write().unwrap().insert(id, Some(author));
+         AUTHORS.write().unwrap().insert(id, Lookup::Known(author));
          (id, accessories::begin_render(id).unwrap())
       });
-      accessories::published(&[(9, user)]);
+      accessories::published(&[GuildMember { guild: 9, user }]);
       let current = messages.map(|(id, revision)| accessories::is_current(id, revision));
       assert_eq!(current, [false, true, false]);
    }

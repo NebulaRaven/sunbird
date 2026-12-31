@@ -14,8 +14,10 @@ use std::sync::{
 
 use phoenix_runtime::{
    Decoration,
+   GuildMember,
+   OwnerCrown,
    Rendered,
-   wasm::decorations::{
+   wasm::decorations::members::{
       self,
       Published,
    },
@@ -41,9 +43,17 @@ struct Rows {
 }
 
 struct Labels {
-   owner_crown: Option<bool>,
+   crown: OwnerCrown,
    /// An empty vector is a completed render without a label. None is in flight.
-   items:       Option<Vec<Label>>,
+   items: Option<Vec<Label>>,
+}
+
+/// A row the worker still has to answer for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingRender {
+   member:   GuildMember,
+   revision: u64,
+   crown:    OwnerCrown,
 }
 
 #[derive(Clone)]
@@ -95,33 +105,32 @@ impl Rows {
       user: u64,
       tx: &mpsc::Sender<u64>,
    ) -> Option<Vec<RenderedAccessory>> {
-      let Row::Member(owner_crown) = row else {
+      let Row::Member(crown) = row else {
          return None;
       };
-      let guild = self.guild?;
+      let member = GuildMember {
+         guild: self.guild?,
+         user,
+      };
       // A publication supersedes even a completed worker result. In particular,
       // an empty answer may revoke a label or hide a duplicate native crown.
-      let labels =
-         match decorations::published(Decoration::GuildMemberName, guild, user, owner_crown) {
-            Some(published) if published.complete => merge(&published, Vec::new()),
-            Some(published) => merge(&published, self.drawn(user, owner_crown, tx)),
-            None => self.drawn(user, owner_crown, tx),
-         };
+      let labels = match members::published(Decoration::GuildMemberName, member, crown) {
+         Some(published) if published.complete => merge(&published, Vec::new()),
+         Some(published) => merge(&published, self.drawn(user, crown, tx)),
+         None => self.drawn(user, crown, tx),
+      };
       (!labels.is_empty()).then(|| labels.into_iter().map(|label| label.item).collect())
    }
 
    /// What the worker drew for `user`, asking it when that is unknown.
-   fn drawn(&mut self, user: u64, owner_crown: Option<bool>, tx: &mpsc::Sender<u64>) -> Vec<Label> {
+   fn drawn(&mut self, user: u64, crown: OwnerCrown, tx: &mpsc::Sender<u64>) -> Vec<Label> {
       if let Some(cached) = self.labels.get(user)
-         && cached.owner_crown == owner_crown
+         && cached.crown == crown
       {
          return cached.items.clone().unwrap_or_default();
       }
       if tx.send(user).is_ok() {
-         self.labels.insert(user, Labels {
-            owner_crown,
-            items: None,
-         });
+         self.labels.insert(user, Labels { crown, items: None });
       } else {
          log::error!("desktop members: guild decoration worker stopped");
       }
@@ -130,9 +139,9 @@ impl Rows {
 
    /// A worker's older answer would come back once a label is evicted. False
    /// when none of `members` are in the server showing.
-   fn published(&mut self, members: &[(u64, u64)]) -> bool {
+   fn published(&mut self, members: &[GuildMember]) -> bool {
       let mut showing = false;
-      for &(guild, user) in members {
+      for &GuildMember { guild, user } in members {
          if self.guild == Some(guild) {
             self.labels.remove(user);
             showing = true;
@@ -141,26 +150,31 @@ impl Rows {
       showing
    }
 
-   fn pending(&self, user: u64) -> Option<(u64, u64, Option<bool>)> {
+   fn pending(&self, user: u64) -> Option<PendingRender> {
       let cached = self.labels.get(user)?;
       if cached.items.is_some() {
          return None;
       }
-      Some((self.guild?, self.labels.revision(user)?, cached.owner_crown))
+      Some(PendingRender {
+         member:   GuildMember {
+            guild: self.guild?,
+            user,
+         },
+         revision: self.labels.revision(user)?,
+         crown:    cached.crown,
+      })
    }
 
-   fn publish(
-      &mut self,
-      user: u64,
-      revision: u64,
-      owner_crown: Option<bool>,
-      items: Vec<Label>,
-   ) -> bool {
+   /// False when `render` was asked for again or given up since.
+   fn publish(&mut self, render: PendingRender, items: Vec<Label>) -> bool {
       let labels = Labels {
-         owner_crown,
+         crown: render.crown,
          items: Some(items),
       };
-      self.labels.replace_at(user, revision, labels).is_some()
+      self
+         .labels
+         .replace_at(render.member.user, render.revision, labels)
+         .is_some()
    }
 }
 
@@ -231,7 +245,7 @@ impl GuildMembers {
       Place::Members.redraw();
    }
 
-   pub fn published(&self, members: &[(u64, u64)]) {
+   pub fn published(&self, members: &[GuildMember]) {
       if self
          .rows
          .lock()
@@ -253,12 +267,10 @@ impl GuildMembers {
       while let Ok(first) = rx.recv() {
          let mut changed = false;
          for user in batch(first, rx) {
-            let Some((guild, revision, owner_crown)) =
-               self.rows.lock().ok().and_then(|rows| rows.pending(user))
-            else {
+            let Some(render) = self.rows.lock().ok().and_then(|rows| rows.pending(user)) else {
                continue;
             };
-            let items = phoenix_runtime::wasm_decorate_member(guild, user, owner_crown)
+            let items = phoenix_runtime::wasm_decorate_member(render.member, render.crown)
                .iter()
                .map(Label::new)
                .collect::<Vec<_>>();
@@ -266,7 +278,7 @@ impl GuildMembers {
             let published = self
                .rows
                .lock()
-               .is_ok_and(|mut rows| rows.publish(user, revision, owner_crown, items));
+               .is_ok_and(|mut rows| rows.publish(render, items));
             changed |= visible && published;
          }
          if changed {
@@ -278,7 +290,26 @@ impl GuildMembers {
 
 #[cfg(test)]
 mod tests {
-   use super::*;
+   use std::sync::mpsc;
+
+   use phoenix_runtime::{
+      GuildMember,
+      OwnerCrown,
+      Rendered,
+      wasm::decorations::members::Published,
+   };
+
+   use super::{
+      Label,
+      Rows,
+      merge,
+   };
+   use crate::members::{
+      MIN_SNOWFLAKE,
+      Row,
+   };
+
+   const ROW: Row = Row::Member(OwnerCrown::Unknown);
 
    const fn label(decorator: u64, priority: i32) -> Rendered {
       Rendered {
@@ -311,21 +342,21 @@ mod tests {
       let (tx, _rx) = mpsc::channel();
       let (a, b, user) = (MIN_SNOWFLAKE, MIN_SNOWFLAKE + 1, MIN_SNOWFLAKE + 2);
       rows.select(Some(a));
-      assert!(rows.lookup(Row::Member(None), user, &tx).is_none());
-      let (guild, first, _) = rows.pending(user).unwrap();
-      assert_eq!(guild, a);
+      assert!(rows.lookup(ROW, user, &tx).is_none());
+      let first = rows.pending(user).unwrap();
+      assert_eq!(first.member.guild, a);
       assert!(!rows.select(Some(a)));
-      assert_eq!(rows.pending(user), Some((a, first, None)));
+      assert_eq!(rows.pending(user), Some(first));
       rows.select(Some(b));
-      assert!(rows.lookup(Row::Member(None), user, &tx).is_none());
-      let (guild, second, _) = rows.pending(user).unwrap();
-      assert_eq!(guild, b);
-      assert!(!rows.publish(user, first, None, vec![]));
-      assert!(rows.publish(user, second, None, vec![]));
+      assert!(rows.lookup(ROW, user, &tx).is_none());
+      let second = rows.pending(user).unwrap();
+      assert_eq!(second.member.guild, b);
+      assert!(!rows.publish(first, vec![]));
+      assert!(rows.publish(second, vec![]));
       rows.select(Some(a));
-      assert!(rows.lookup(Row::Member(None), user, &tx).is_none());
-      assert_eq!(rows.pending(user).unwrap().0, a);
-      assert!(!rows.publish(user, first, None, vec![]));
+      assert!(rows.lookup(ROW, user, &tx).is_none());
+      assert_eq!(rows.pending(user).unwrap().member.guild, a);
+      assert!(!rows.publish(first, vec![]));
    }
 
    #[test]
@@ -333,23 +364,23 @@ mod tests {
       let mut rows = Rows::new();
       let (tx, rx) = mpsc::channel();
       let user = MIN_SNOWFLAKE + 1;
-      let plain = Row::Member(Some(false));
-      let crowned = Row::Member(Some(true));
+      let plain = Row::Member(OwnerCrown::Absent);
+      let crowned = Row::Member(OwnerCrown::Drawn);
       rows.select(Some(MIN_SNOWFLAKE));
       assert!(rows.lookup(plain, user, &tx).is_none());
-      let (_, first, crown) = rows.pending(user).unwrap();
-      assert_eq!(crown, Some(false));
-      assert!(rows.publish(user, first, crown, vec![Label::new(&label(9, 0))]));
+      let first = rows.pending(user).unwrap();
+      assert_eq!(first.crown, OwnerCrown::Absent);
+      assert!(rows.publish(first, vec![Label::new(&label(9, 0))]));
       assert!(rows.lookup(plain, user, &tx).is_some());
       assert!(rows.lookup(crowned, user, &tx).is_none());
-      let (_, second, crown) = rows.pending(user).unwrap();
-      assert_eq!(crown, Some(true));
+      let second = rows.pending(user).unwrap();
+      assert_eq!(second.crown, OwnerCrown::Drawn);
       assert!(rows.lookup(crowned, user, &tx).is_none());
       assert!(rows.lookup(plain, user, &tx).is_none());
-      assert!(!rows.publish(user, second, crown, vec![]));
-      let (_, third, crown) = rows.pending(user).unwrap();
-      assert_eq!(crown, Some(false));
-      assert!(rows.publish(user, third, crown, vec![]));
+      assert!(!rows.publish(second, vec![]));
+      let third = rows.pending(user).unwrap();
+      assert_eq!(third.crown, OwnerCrown::Absent);
+      assert!(rows.publish(third, vec![]));
       assert_eq!(rx.try_iter().count(), 3);
    }
 
@@ -358,21 +389,27 @@ mod tests {
       let mut rows = Rows::new();
       let (tx, rx) = mpsc::channel();
       let (guild, user) = (MIN_SNOWFLAKE, MIN_SNOWFLAKE + 2);
-      let row = Row::Member(None);
+      let member = GuildMember { guild, user };
       rows.select(Some(guild));
-      assert!(rows.lookup(row, user, &tx).is_none());
-      let (_, first, crown) = rows.pending(user).unwrap();
-      assert!(!rows.published(&[(guild + 1, user)]));
-      assert!(rows.published(&[(guild, user + 1)]));
-      assert!(rows.publish(user, first, crown, vec![Label::new(&label(9, 0))]));
-      assert!(rows.lookup(row, user, &tx).is_some());
-      assert!(rows.published(&[(guild, user)]));
-      assert!(rows.lookup(row, user, &tx).is_none());
-      let (_, second, crown) = rows.pending(user).unwrap();
+      assert!(rows.lookup(ROW, user, &tx).is_none());
+      let first = rows.pending(user).unwrap();
+      assert!(!rows.published(&[GuildMember {
+         guild: guild + 1,
+         user,
+      }]));
+      assert!(rows.published(&[GuildMember {
+         guild,
+         user: user + 1,
+      }]));
+      assert!(rows.publish(first, vec![Label::new(&label(9, 0))]));
+      assert!(rows.lookup(ROW, user, &tx).is_some());
+      assert!(rows.published(&[member]));
+      assert!(rows.lookup(ROW, user, &tx).is_none());
+      let second = rows.pending(user).unwrap();
       // Nor may an answer still on its way take its place.
-      assert!(rows.published(&[(guild, user)]));
-      assert!(!rows.publish(user, second, crown, vec![Label::new(&label(9, 0))]));
-      assert!(rows.lookup(row, user, &tx).is_none());
+      assert!(rows.published(&[member]));
+      assert!(!rows.publish(second, vec![Label::new(&label(9, 0))]));
+      assert!(rows.lookup(ROW, user, &tx).is_none());
       assert_eq!(rx.try_iter().count(), 3);
    }
 
@@ -381,20 +418,20 @@ mod tests {
       let mut rows = Rows::new();
       let (tx, rx) = mpsc::channel();
       let user = MIN_SNOWFLAKE + 1;
-      assert!(rows.lookup(Row::Member(None), user, &tx).is_none());
+      assert!(rows.lookup(ROW, user, &tx).is_none());
       rows.select(Some(MIN_SNOWFLAKE));
       assert!(rows.lookup(Row::User, user, &tx).is_none());
       assert!(rx.try_recv().is_err());
-      assert!(rows.lookup(Row::Member(None), user, &tx).is_none());
+      assert!(rows.lookup(ROW, user, &tx).is_none());
       assert_eq!(rx.try_recv().unwrap(), user);
-      let (_, revision, crown) = rows.pending(user).unwrap();
-      assert!(rows.publish(user, revision, crown, vec![Label::new(&label(9, 0))]));
-      assert!(rows.lookup(Row::Member(None), user, &tx).is_some());
+      let render = rows.pending(user).unwrap();
+      assert!(rows.publish(render, vec![Label::new(&label(9, 0))]));
+      assert!(rows.lookup(ROW, user, &tx).is_some());
       assert!(rows.lookup(Row::User, user, &tx).is_none());
       rows.select(None);
-      assert!(rows.lookup(Row::Member(None), user, &tx).is_none());
+      assert!(rows.lookup(ROW, user, &tx).is_none());
       rows.select(Some(0));
-      assert!(rows.lookup(Row::Member(None), user, &tx).is_none());
+      assert!(rows.lookup(ROW, user, &tx).is_none());
       assert!(rx.try_recv().is_err());
    }
 }

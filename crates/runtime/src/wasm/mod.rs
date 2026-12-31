@@ -71,7 +71,6 @@ use std::{
    },
 };
 
-pub(crate) use bindings::sunbird::plugin::ui::MemberContext;
 use session::{
    Clock,
    Io,
@@ -243,7 +242,7 @@ pub struct Guest {
    /// One entry per in-flight composer press. Async handlers can overlap.
    composers:     Vec<crate::ComposerTarget>,
    /// The member row being drawn by this guest.
-   render_member: Option<MemberContext>,
+   render_member: Option<bindings::sunbird::plugin::ui::MemberContext>,
 }
 
 /// A plugin's state that outlives its store across restarts.
@@ -1382,7 +1381,7 @@ impl Host {
    /// Tells every running plugin that exports `account-handler` that `user`
    /// came to the front.
    pub fn account_switched(&self, user: u64) {
-      decorations::reset_members();
+      decorations::members::reset_members();
       let plugins = lock(&self.plugins).values().cloned().collect::<Vec<_>>();
       for session in plugins.iter().filter_map(|plugin| plugin.session()) {
          session.run(Box::new(move |accessor, instance| {

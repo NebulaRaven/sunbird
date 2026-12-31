@@ -31,9 +31,10 @@ use phoenix_runtime::{
    Decoration,
    DecorationHit,
    Glyph,
+   GuildMember,
    Piece,
    Rendered,
-   wasm::decorations::Published,
+   wasm::decorations::members::Published,
 };
 use phoenix_sigs::locate::{
    message,
@@ -407,7 +408,7 @@ pub fn redecorate(message_id: Option<u64>) {
 
 /// Asks again about cached messages by authors whose labels changed, whose
 /// older answers would come back once a label is evicted.
-pub fn published(members: &[(u64, u64)]) {
+pub fn published(members: &[GuildMember]) {
    for id in crate::headers::messages_by(members) {
       requeue(id);
    }

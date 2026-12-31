@@ -1262,7 +1262,7 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
    let store = crate::gateway::handling_store();
    let hooks = {
       let doc = lock(&current);
-      super::decorations::observe_channels(name, &doc.parsed);
+      super::decorations::members::observe_channels(name, &doc.parsed);
       hooks_for(event, false, &doc.parsed)
    };
    for (session, tag) in hooks {

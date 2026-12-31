@@ -226,7 +226,7 @@ pub fn apply(rail: *mut u8, cx: *mut c_void) {
          // SAFETY: the list render supplies its live Rail on the UI thread.
          .then(|| unsafe { selected(rail, location) })
          .flatten();
-      crate::members::GUILD_MEMBERS.select(guild);
+      crate::members::guild::GUILD_MEMBERS.select(guild);
    }
    if rail.is_null() || cx.is_null() {
       SEEN.set(None);

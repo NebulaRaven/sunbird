@@ -561,6 +561,21 @@ pub struct WasmDecorator {
    pub title:      String,
 }
 
+/// A user in one of their servers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GuildMember {
+   pub guild: u64,
+   pub user:  u64,
+}
+
+/// Whether Discord draws its own owner crown on a member's row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerCrown {
+   Unknown,
+   Absent,
+   Drawn,
+}
+
 /// How a DM section orders its channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmSectionOrder {
@@ -2067,9 +2082,9 @@ pub trait Platform: Sync {
    /// asks it again.
    fn redecorate(&self, _decorator: &WasmDecorator, _id: Option<u64>) {}
 
-   /// The labels of `members`, each a server and a user, changed. They are
-   /// painted from the runtime, and what was drawn for them before is stale.
-   fn published_members(&self, _at: Decoration, _members: &[(u64, u64)]) {}
+   /// The labels of `members` changed. They are painted from the runtime, and
+   /// what was drawn for them before is stale.
+   fn published_members(&self, _at: Decoration, _members: &[GuildMember]) {}
 }
 
 #[cfg(test)]

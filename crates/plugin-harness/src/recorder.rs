@@ -37,6 +37,7 @@ use phoenix_runtime::{
    DmListLayoutSpec,
    Face,
    Gesture,
+   GuildMember,
    HeldKeys,
    Here,
    Holding,
@@ -1094,8 +1095,8 @@ impl Platform for Recorder {
       ));
    }
 
-   fn published_members(&self, at: Decoration, members: &[(u64, u64)]) {
-      for (guild, user) in members {
+   fn published_members(&self, at: Decoration, members: &[GuildMember]) {
+      for GuildMember { guild, user } in members {
          record(format!("published {at:?} {guild} Some({user})"));
       }
    }

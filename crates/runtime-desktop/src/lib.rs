@@ -199,6 +199,7 @@ use phoenix_runtime::{
    Error,
    FloatingPanelLook,
    Gesture,
+   GuildMember,
    HeldKeys,
    Here,
    Holding,
@@ -2346,7 +2347,7 @@ impl Platform for Desktop {
       }
       if decoration == Decoration::GuildMemberName {
          #[cfg(all(windows, x86_desktop))]
-         return members::GUILD_MEMBERS
+         return members::guild::GUILD_MEMBERS
             .ready()
             .then_some(())
             .ok_or(UiRefusal::NotFoundInThisBuild);
@@ -2458,11 +2459,11 @@ impl Platform for Desktop {
       redecorate(decorator.decoration, id);
    }
 
-   fn published_members(&self, at: Decoration, members: &[(u64, u64)]) {
+   fn published_members(&self, at: Decoration, members: &[GuildMember]) {
       match at {
          Decoration::MessageAuthor => accessories::published(members),
          #[cfg(all(windows, x86_desktop))]
-         Decoration::GuildMemberName => members::GUILD_MEMBERS.published(members),
+         Decoration::GuildMemberName => members::guild::GUILD_MEMBERS.published(members),
          _ => {},
       }
    }
@@ -2485,7 +2486,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::GuildMemberName => {
          #[cfg(all(windows, x86_desktop))]
-         members::GUILD_MEMBERS.redecorate(id);
+         members::guild::GUILD_MEMBERS.redecorate(id);
       },
       Decoration::ProfileSection => {},
       #[cfg(x86_desktop)]

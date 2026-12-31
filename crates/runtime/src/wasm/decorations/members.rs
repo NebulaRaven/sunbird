@@ -23,6 +23,8 @@ use super::{
 };
 use crate::{
    Decoration,
+   GuildMember,
+   OwnerCrown,
    Rendered,
    WasmDecorator,
    wasm::{
@@ -59,12 +61,20 @@ impl<K: Copy + Hash + Eq, V: PartialEq> Recent<K, V> {
    }
 }
 
-pub(super) type Labels = Recent<(u64, u64), (Option<Arc<Rendered>>, bool)>;
+/// A decorator's answer for one member.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Prepared {
+   pub label:      Option<Arc<Rendered>>,
+   /// Leaves the label out where Discord draws its own owner crown.
+   pub skip_crown: bool,
+}
+
+pub(super) type Labels = Recent<GuildMember, Prepared>;
 
 impl Labels {
    fn forget(&mut self, user: u64) {
       self.order.retain(|key| {
-         let keep = key.1 != user;
+         let keep = key.user != user;
          if !keep {
             self.values.remove(key);
          }
@@ -104,19 +114,18 @@ pub struct Published {
 /// None when no decorator answered. Never wait on a plugin or its registry on
 /// the UI thread, or suppress another decorator which still needs render.
 #[must_use]
-pub fn published(at: Decoration, guild: u64, user: u64, crown: Option<bool>) -> Option<Published> {
-   if guild == 0 || !active(at) {
+pub fn published(at: Decoration, member: GuildMember, crown: OwnerCrown) -> Option<Published> {
+   if member.guild == 0 || !active(at) {
       return None;
    }
-   answers(&REGISTRATIONS.try_lock().ok()?, at, guild, user, crown)
+   answers(&REGISTRATIONS.try_lock().ok()?, at, member, crown)
 }
 
 fn answers(
    registrations: &[Registration],
    at: Decoration,
-   guild: u64,
-   user: u64,
-   crown: Option<bool>,
+   member: GuildMember,
+   crown: OwnerCrown,
 ) -> Option<Published> {
    let mut found = Published {
       labels:   Vec::new(),
@@ -127,15 +136,15 @@ fn answers(
       .iter()
       .filter(|reg| reg.decorator.decoration == at)
    {
-      let Some((item, skip)) = registration.members.values.get(&(guild, user)) else {
+      let Some(prepared) = registration.members.values.get(&member) else {
          found.complete = false;
          continue;
       };
       found.answered.push(registration.decorator.id);
-      if let Some(item) = item
-         && !(*skip && crown == Some(true))
+      if let Some(label) = &prepared.label
+         && !(prepared.skip_crown && crown == OwnerCrown::Drawn)
       {
-         found.labels.push((**item).clone());
+         found.labels.push((**label).clone());
       }
    }
    found.labels.sort_by_key(|label| label.priority);
@@ -227,23 +236,59 @@ pub fn observe_channels(event: &str, data: &Value) {
 
 #[cfg(test)]
 mod tests {
-   use std::sync::Weak;
+   use std::{
+      collections::{
+         HashMap,
+         VecDeque,
+      },
+      sync::{
+         Arc,
+         Weak,
+      },
+   };
 
    use serde_json::json;
 
-   use super::*;
+   use super::{
+      LIMIT,
+      Labels,
+      Prepared,
+      Published,
+      Recent,
+      add_guild,
+      answers,
+      forget,
+   };
+   use crate::{
+      Decoration,
+      GuildMember,
+      OwnerCrown,
+      Rendered,
+      WasmDecorator,
+      wasm::{
+         decorations::{
+            REGISTRATIONS,
+            Registration,
+         },
+         lock,
+      },
+   };
+
+   const fn member(guild: u64, user: u64) -> GuildMember {
+      GuildMember { guild, user }
+   }
 
    #[test]
    fn bounded_members_keep_the_same_user_separate_across_guilds() {
       let mut labels = Labels::default();
-      assert!(labels.insert((1, 1), (None, true)));
-      assert!(!labels.insert((1, 1), (None, true)));
+      assert!(labels.insert(member(1, 1), Prepared::default()));
+      assert!(!labels.insert(member(1, 1), Prepared::default()));
       for id in 2..=LIMIT as u64 + 1 {
-         labels.insert((id, 1), (None, false));
+         labels.insert(member(id, 1), Prepared::default());
       }
       assert_eq!(labels.order.len(), LIMIT);
-      assert!(!labels.values.contains_key(&(1, 1)));
-      assert!(labels.values.contains_key(&(2, 1)));
+      assert!(!labels.values.contains_key(&member(1, 1)));
+      assert!(labels.values.contains_key(&member(2, 1)));
    }
 
    fn registration(id: u64, decoration: Decoration, members: Labels) -> Registration {
@@ -270,15 +315,19 @@ mod tests {
          tint:      None,
          decorator: 2,
       };
+      let labeled = Prepared {
+         label:      Some(Arc::new(label.clone())),
+         skip_crown: false,
+      };
       let mut registrations = [
          (1, None),
-         (2, Some(Some(Arc::new(label.clone())))),
-         (3, Some(None)),
+         (2, Some(labeled)),
+         (3, Some(Prepared::default())),
       ]
       .map(|(id, answer)| {
          let mut members = Labels::default();
-         if let Some(item) = answer {
-            members.insert((1, 5), (item, false));
+         if let Some(prepared) = answer {
+            members.insert(member(1, 5), prepared);
          }
          registration(id, at, members)
       });
@@ -287,22 +336,23 @@ mod tests {
          answered: vec![2, 3],
          complete: false,
       };
-      assert_eq!(answers(&registrations, at, 1, 6, None), None);
-      assert_eq!(
-         answers(&registrations, at, 1, 5, None).as_ref(),
-         Some(&published)
-      );
-      registrations[0].members.insert((1, 5), (None, false));
+      let ask = |all: &_, user| answers(all, at, member(1, user), OwnerCrown::Unknown);
+      assert_eq!(ask(&registrations, 6), None);
+      assert_eq!(ask(&registrations, 5).as_ref(), Some(&published));
+      registrations[0]
+         .members
+         .insert(member(1, 5), Prepared::default());
       published.answered.insert(0, 1);
       published.complete = true;
-      assert_eq!(answers(&registrations, at, 1, 5, None), Some(published));
+      assert_eq!(ask(&registrations, 5), Some(published));
    }
 
    #[test]
    fn a_forgotten_user_is_asked_about_again() {
       let mut members = Labels::default();
-      for key in [(1, 5), (2, 5), (1, 6)] {
-         members.insert(key, (None, false));
+      let all = [member(1, 5), member(2, 5), member(1, 6)];
+      for key in all {
+         members.insert(key, Prepared::default());
       }
       let added = registration(u64::MAX, Decoration::MessageAuthor, members);
       let mut decorator = added.decorator.clone();
@@ -313,12 +363,11 @@ mod tests {
             .find(|reg| reg.decorator.id == u64::MAX)
             .map(|reg| (reg.members.values.len(), reg.members.order.clone()))
       };
-      let all = VecDeque::from([(1, 5), (2, 5), (1, 6)]);
       forget(&decorator, Some(5));
-      assert_eq!(kept(), Some((3, all)), "that id is a message's");
+      assert_eq!(kept(), Some((3, all.into())), "that id is a message's");
       decorator.decoration = Decoration::GuildMemberName;
       forget(&decorator, Some(5));
-      assert_eq!(kept(), Some((1, VecDeque::from([(1, 6)]))));
+      assert_eq!(kept(), Some((1, VecDeque::from([member(1, 6)]))));
       forget(&decorator, None);
       assert_eq!(kept(), Some((0, VecDeque::new())));
       lock(&REGISTRATIONS).retain(|reg| reg.decorator.id != decorator.id);
