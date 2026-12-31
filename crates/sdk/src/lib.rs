@@ -403,8 +403,8 @@ names! {
       /// After the timestamp on phones. Desktop draws it after the author or below a
       /// headerless message.
       MessageHeader = "message-header",
-      /// After the name in a message header on x64 desktops, never under grouped messages.
-      /// The id is the message's. Set `tint` for a rounded background behind the text.
+      /// After the name in a message header on x64 desktops and arm64 Macs, never under grouped
+      /// messages. The id is the message's. Set `tint` for a rounded background behind the text.
       MessageAuthor = "message-author",
       /// A mark on a message, identified by its message id.
       ///

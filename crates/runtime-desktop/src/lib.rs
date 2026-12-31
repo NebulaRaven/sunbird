@@ -2336,6 +2336,14 @@ impl Platform for Desktop {
          #[cfg(not(all(x86_desktop, not(target_os = "macos"))))]
          return Err(UiRefusal::NotOnThisPlatform);
       }
+      if decoration == Decoration::MessageAuthor && !headers::has_author_text() {
+         // On arm64 only macOS has the text builders.
+         return Err(if cfg!(any(x86_desktop, target_os = "macos")) {
+            UiRefusal::NotFoundInThisBuild
+         } else {
+            UiRefusal::NotOnThisPlatform
+         });
+      }
       if decoration == Decoration::GuildMemberName {
          #[cfg(all(windows, x86_desktop))]
          return members::GUILD_MEMBERS
@@ -2345,8 +2353,7 @@ impl Platform for Desktop {
          #[cfg(not(all(windows, x86_desktop)))]
          return Err(UiRefusal::NotOnThisPlatform);
       }
-      if decoration == Decoration::MessageAuthor && !headers::has_author_text()
-         || decoration == Decoration::TimeoutTooltip && !headers::has_timeout_icon()
+      if decoration == Decoration::TimeoutTooltip && !headers::has_timeout_icon()
          || decoration == Decoration::MessageEdits
             && !(edits::installed() && accessories::tints_body())
          || decoration == Decoration::MessageToolbar
