@@ -222,12 +222,10 @@ pub fn apply(rail: *mut u8, cx: *mut c_void) {
    if let Some(&location) = SELECTION.get() {
       // A read-only channel may have no composer. The rail still knows
       // its server, even when no plugin is managing folders.
-      let guild = if rail.is_null() {
-         None
-      } else {
+      let guild = (!rail.is_null())
          // SAFETY: the list render supplies its live Rail on the UI thread.
-         unsafe { selected(rail, location) }
-      };
+         .then(|| unsafe { selected(rail, location) })
+         .flatten();
       crate::members::GUILD_MEMBERS.select(guild);
    }
    if rail.is_null() || cx.is_null() {

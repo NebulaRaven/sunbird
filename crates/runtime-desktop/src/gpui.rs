@@ -2505,6 +2505,7 @@ fn beside_time(marks: &[Piece]) -> Option<Piece> {
    Some(Piece {
       text: String::new(),
       color: mark.color,
+      badge: None,
       icons: vec![mark.icons[0].clone()],
       owner: mark.owner,
    })
