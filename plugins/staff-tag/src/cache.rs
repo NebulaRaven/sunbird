@@ -667,9 +667,10 @@ async fn read_author(
 }
 
 /// Desktop can retain a member on a cached message even when both the
-/// drawn copy and the members table lack it. Look up the missing people
-/// together and return only the latest role snapshot per guild and user.
-async fn read_snapshots(keys: &[Key], session: u64, changed: &mut HashSet<Key>) {
+/// drawn copy and the members table lack it. Look up all the missing people
+/// together, as each query reads the whole table, and return only the latest
+/// role snapshot per guild and user.
+async fn read_snapshots(keys: &HashSet<Key>, session: u64, changed: &mut HashSet<Key>) {
    let pairs = vec!["(?, ?)"; keys.len()].join(", ");
    // With one MAX, SQLite takes the other columns from the same row. The
    // message id in the key is zero-padded, so its text order is chronological.
@@ -799,9 +800,8 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
             .filter(|&key| key.guild != 0 && !state.cache.has_member_record(key))
             .collect::<HashSet<_>>()
       });
-      let missing = Vec::from_iter(missing);
-      for chunk in missing.chunks(400) {
-         read_snapshots(chunk, session, &mut changed).await;
+      if !missing.is_empty() {
+         read_snapshots(&missing, session, &mut changed).await;
       }
    }
    // Only fall back to the newest message when both live events and the
