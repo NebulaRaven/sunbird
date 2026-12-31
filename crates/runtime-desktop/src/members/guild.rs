@@ -24,6 +24,7 @@ use phoenix_runtime::{
 use super::{
    MAX_CACHE_ENTRIES,
    MIN_SNOWFLAKE,
+   Place,
    Row,
 };
 use crate::{
@@ -31,10 +32,6 @@ use crate::{
    cache::{
       BoundedCache,
       batch,
-   },
-   redraw::{
-      self,
-      Target,
    },
 };
 
@@ -131,13 +128,17 @@ impl Rows {
       Vec::new()
    }
 
-   /// A worker's older answer would come back once a label is evicted.
-   fn published(&mut self, members: &[(u64, u64)]) {
+   /// A worker's older answer would come back once a label is evicted. False
+   /// when none of `members` are in the server showing.
+   fn published(&mut self, members: &[(u64, u64)]) -> bool {
+      let mut showing = false;
       for &(guild, user) in members {
          if self.guild == Some(guild) {
             self.labels.remove(user);
+            showing = true;
          }
       }
+      showing
    }
 
    fn pending(&self, user: u64) -> Option<(u64, u64, Option<bool>)> {
@@ -175,10 +176,6 @@ pub static GUILD_MEMBERS: GuildMembers = GuildMembers {
    worker:    OnceLock::new(),
 };
 
-fn redraw() {
-   redraw::invalidate_or_fallback(&[Target::Members]);
-}
-
 pub(super) fn active() -> bool {
    phoenix_runtime::wasm_decorates(Decoration::GuildMemberName)
 }
@@ -213,7 +210,7 @@ impl GuildMembers {
 
    pub fn select(&self, guild: Option<u64>) {
       if self.rows.lock().is_ok_and(|mut rows| rows.select(guild)) && active() {
-         redraw();
+         Place::Members.redraw();
       }
    }
 
@@ -231,14 +228,17 @@ impl GuildMembers {
       } else {
          self.clear_cache();
       }
-      redraw();
+      Place::Members.redraw();
    }
 
    pub fn published(&self, members: &[(u64, u64)]) {
-      if let Ok(mut rows) = self.rows.lock() {
-         rows.published(members);
+      if self
+         .rows
+         .lock()
+         .is_ok_and(|mut rows| rows.published(members))
+      {
+         Place::Members.redraw();
       }
-      redraw();
    }
 
    pub(super) fn lookup(&self, row: Row, user: u64) -> Option<Vec<RenderedAccessory>> {
@@ -270,7 +270,7 @@ impl GuildMembers {
             changed |= visible && published;
          }
          if changed {
-            redraw();
+            Place::Members.redraw();
          }
       }
    }
@@ -362,14 +362,15 @@ mod tests {
       rows.select(Some(guild));
       assert!(rows.lookup(row, user, &tx).is_none());
       let (_, first, crown) = rows.pending(user).unwrap();
-      rows.published(&[(guild + 1, user), (guild, user + 1)]);
+      assert!(!rows.published(&[(guild + 1, user)]));
+      assert!(rows.published(&[(guild, user + 1)]));
       assert!(rows.publish(user, first, crown, vec![Label::new(&label(9, 0))]));
       assert!(rows.lookup(row, user, &tx).is_some());
-      rows.published(&[(guild, user)]);
+      assert!(rows.published(&[(guild, user)]));
       assert!(rows.lookup(row, user, &tx).is_none());
       let (_, second, crown) = rows.pending(user).unwrap();
       // Nor may an answer still on its way take its place.
-      rows.published(&[(guild, user)]);
+      assert!(rows.published(&[(guild, user)]));
       assert!(!rows.publish(user, second, crown, vec![Label::new(&label(9, 0))]));
       assert!(rows.lookup(row, user, &tx).is_none());
       assert_eq!(rx.try_iter().count(), 3);
