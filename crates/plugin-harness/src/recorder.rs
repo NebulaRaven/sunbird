@@ -1087,6 +1087,12 @@ impl Platform for Recorder {
       ));
    }
 
+   fn published_members(&self, at: Decoration, members: &[(u64, u64)]) {
+      for (guild, user) in members {
+         record(format!("published {at:?} {guild} Some({user})"));
+      }
+   }
+
    fn update_button(&self, id: u64, button: &ButtonSpec) {
       record(format!("update_button {id:?} {button:?}"));
       self.with(|state| {

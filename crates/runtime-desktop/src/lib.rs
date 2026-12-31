@@ -2453,11 +2453,11 @@ impl Platform for Desktop {
       redecorate(decorator.decoration, id);
    }
 
-   fn published_members(&self, at: Decoration) {
+   fn published_members(&self, at: Decoration, members: &[(u64, u64)]) {
       match at {
-         Decoration::MessageAuthor => accessories::redraw(),
+         Decoration::MessageAuthor => accessories::published(members),
          #[cfg(all(windows, x86_desktop))]
-         Decoration::GuildMemberName => redraw::invalidate_or_fallback(&[redraw::Target::Members]),
+         Decoration::GuildMemberName => members::GUILD_MEMBERS.published(members),
          _ => {},
       }
    }

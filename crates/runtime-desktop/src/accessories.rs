@@ -399,6 +399,23 @@ pub fn redecorate(message_id: Option<u64>) {
       redraw();
       return;
    };
+   if !requeue(id) {
+      redraw();
+   }
+}
+
+/// Asks again about cached messages by authors whose labels changed, whose
+/// older answers would come back once a label is evicted, or right away beside
+/// a decorator that only renders.
+pub fn published(members: &[(u64, u64)]) {
+   for id in crate::headers::messages_by(members) {
+      requeue(id);
+   }
+   redraw();
+}
+
+/// False when nothing was drawn for `id` yet.
+fn requeue(id: u64) -> bool {
    // Wasm decorators only answer on the worker, so dropping the entry drew
    // the row bare until it did (a one-frame flicker on each redecorate).
    let queued = CACHE.write().is_ok_and(|mut map| {
@@ -410,9 +427,8 @@ pub fn redecorate(message_id: Option<u64>) {
    });
    if queued {
       let _ = ensure_worker().send(id);
-   } else {
-      redraw();
    }
+   queued
 }
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));

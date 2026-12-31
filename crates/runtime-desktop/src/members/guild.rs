@@ -102,6 +102,16 @@ impl Rows {
       None
    }
 
+   /// A worker's older answer would come back once a label is evicted, or
+   /// right away beside a decorator that only renders.
+   fn published(&mut self, members: &[(u64, u64)]) {
+      for &(guild, user) in members {
+         if self.guild == Some(guild) {
+            self.labels.remove(user);
+         }
+      }
+   }
+
    fn pending(&self, user: u64) -> Option<(u64, u64, Option<bool>)> {
       let cached = self.labels.get(user)?;
       if cached.items.is_some() {
@@ -196,6 +206,13 @@ impl GuildMembers {
       redraw();
    }
 
+   pub fn published(&self, members: &[(u64, u64)]) {
+      if let Ok(mut rows) = self.rows.lock() {
+         rows.published(members);
+      }
+      redraw();
+   }
+
    pub(super) fn lookup(&self, row: Row, user: u64) -> Option<Vec<RenderedAccessory>> {
       if !active() {
          return None;
@@ -280,6 +297,28 @@ mod tests {
       let (_, third, crown) = rows.pending(user).unwrap();
       assert_eq!(crown, Some(false));
       assert!(rows.publish(user, third, crown, vec![]));
+      assert_eq!(rx.try_iter().count(), 3);
+   }
+
+   #[test]
+   fn a_new_label_outdates_what_was_drawn_before_it() {
+      let mut rows = Rows::new();
+      let (tx, rx) = mpsc::channel();
+      let (guild, user) = (MIN_SNOWFLAKE, MIN_SNOWFLAKE + 2);
+      let row = Row::Member(None);
+      rows.select(Some(guild));
+      assert!(rows.lookup(row, user, &tx).is_none());
+      let (_, first, crown) = rows.pending(user).unwrap();
+      rows.published(&[(guild + 1, user), (guild, user + 1)]);
+      assert!(rows.publish(user, first, crown, vec![RenderedAccessory::default()]));
+      assert!(rows.lookup(row, user, &tx).is_some());
+      rows.published(&[(guild, user)]);
+      assert!(rows.lookup(row, user, &tx).is_none());
+      let (_, second, crown) = rows.pending(user).unwrap();
+      // Nor may an answer still on its way take its place.
+      rows.published(&[(guild, user)]);
+      assert!(!rows.publish(user, second, crown, vec![RenderedAccessory::default()]));
+      assert!(rows.lookup(row, user, &tx).is_none());
       assert_eq!(rx.try_iter().count(), 3);
    }
 

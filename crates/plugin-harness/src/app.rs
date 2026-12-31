@@ -2709,13 +2709,17 @@ impl App {
       self.draw_twice(|| phoenix_runtime::wasm_decorate_member(server.0, user.0, owner_crown))
    }
 
-   /// Whether a decorator asked the host to redraw this particular row.
+   /// Whether a decorator asked the host to redraw this particular row, or
+   /// gave its member a new label.
    #[must_use]
    pub fn requested_redraw(&self, spot: Decoration, id: u64) -> bool {
       let place = format!(" {spot:?} priority=");
       let row = format!(" Some({id})");
       self.session.trace().iter().any(|line| {
-         line.starts_with("redecorate ") && line.contains(&place) && line.ends_with(&row)
+         let asked = line.starts_with("redecorate ") && line.contains(&place)
+            || spot == Decoration::GuildMemberName
+               && line.starts_with("published GuildMemberName ");
+         asked && line.ends_with(&row)
       })
    }
 

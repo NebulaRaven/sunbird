@@ -738,6 +738,29 @@ pub fn rendered(message_id: u64, json: Option<&str>) {
    }
 }
 
+/// Learns the author of a row serialized before a decorator needed it. A
+/// grouped row has no header that would ask.
+pub fn seen(message_id: u64) {
+   if phoenix_runtime::wasm_decorates(Decoration::MessageAuthor) {
+      let _ = author_of(message_id);
+   }
+}
+
+/// The messages by any of `members`, each a server and a user. A message's
+/// server may not be known yet, so its author alone counts.
+pub fn messages_by(members: &[(u64, u64)]) -> Vec<u64> {
+   let users = members
+      .iter()
+      .map(|&(_, user)| user)
+      .collect::<HashSet<_>>();
+   AUTHORS.read().map_or_default(|map| {
+      map.iter()
+         .filter(|(_, author)| author.is_some_and(|author| users.contains(&author.id)))
+         .map(|(message, _)| message)
+         .collect()
+   })
+}
+
 /// Only unscoped name decorators can use the worker's author id alone.
 fn author_of(message_id: u64) -> Option<Author> {
    if let Some(&author) = AUTHORS.read().ok()?.get(message_id) {
@@ -1479,6 +1502,24 @@ mod tests {
          NameRow::Member.scaled_badge_lengths(chat, window),
          (gpui_px(15.0), gpui_px(20.0))
       );
+   }
+
+   #[test]
+   fn new_labels_outdate_only_their_authors_messages() {
+      let (user, other) = (MIN_SNOWFLAKE + 57, MIN_SNOWFLAKE + 58);
+      let messages = [(1, user), (2, other), (3, user)].map(|(n, author)| {
+         let id = MIN_SNOWFLAKE + 7000 + n;
+         // A message without a known server counts as well.
+         let author = Author {
+            id:     author,
+            origin: (n == 1).then_some(Origin::Guild(9)),
+         };
+         AUTHORS.write().unwrap().insert(id, Some(author));
+         (id, accessories::begin_render(id).unwrap())
+      });
+      accessories::published(&[(9, user)]);
+      let current = messages.map(|(id, revision)| accessories::is_current(id, revision));
+      assert_eq!(current, [false, true, false]);
    }
 
    #[test]

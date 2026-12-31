@@ -738,19 +738,15 @@ async fn read_pending(session: u64, pending: &HashSet<Target>, retry: bool) {
       }
       state.redraw_members(&changed);
       for target in unresolved {
-         if state
-            .cache
-            .key(target)
-            .is_some_and(|key| state.cache.known(key))
-            && state.drawn.remove(&target)
+         if let Target::Message(id) = target
+            && state
+               .cache
+               .key(target)
+               .is_some_and(|key| state.cache.known(key))
+            && state.drawn.remove(&id)
+            && let Some(chat) = &state.chat
          {
-            let (slot, id) = match target {
-               Target::Message(id) => (&state.chat, id),
-               Target::Member((_, user)) => (&state.members, user),
-            };
-            if let Some(decorator) = slot {
-               decorator.invalidate(Some(id));
-            }
+            chat.invalidate(Some(id));
          }
       }
       state.trim_headers();

@@ -169,13 +169,7 @@ impl ui::HostDecorator for Guest {
       if let Ok(decorator) = self.table.get(&decorator)
          && let Some(platform) = crate::platform()
       {
-         if id.is_none()
-            && let Some(registration) = lock(&REGISTRATIONS)
-               .iter_mut()
-               .find(|reg| reg.decorator.id == decorator.0.id)
-         {
-            registration.members = members::Labels::default();
-         }
+         members::forget(&decorator.0, id);
          platform.redecorate(&decorator.0, id);
       }
    }
@@ -206,7 +200,7 @@ impl ui::HostDecorator for Guest {
             (group.guild, group.users, style, group.skip_crown)
          })
          .collect::<Vec<_>>();
-      let mut changed = false;
+      let mut changed = Vec::new();
       {
          let mut all = lock(&REGISTRATIONS);
          let Some(reg) = all.iter_mut().find(|reg| reg.decorator.id == decorator.id) else {
@@ -214,13 +208,17 @@ impl ui::HostDecorator for Guest {
          };
          for (guild, users, style, skip) in batches {
             for user in users {
-               changed |= reg.members.insert((guild, user), (style.clone(), skip));
+               if reg.members.insert((guild, user), (style.clone(), skip)) {
+                  changed.push((guild, user));
+               }
             }
          }
          drop(all);
       }
-      if changed && let Some(platform) = crate::platform() {
-         platform.published_members(at);
+      if !changed.is_empty()
+         && let Some(platform) = crate::platform()
+      {
+         platform.published_members(at, &changed);
       }
    }
 

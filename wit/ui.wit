@@ -378,10 +378,13 @@ interface ui {
    /// Draws through `ui-handler.render` per item, kept until `invalidate`. Dropping it takes its
    /// drawings down.
    resource decorator {
-      /// Asks again for `id`, or for every item without one.
+      /// Asks again for `id`, or for every item without one. This also drops the names
+      /// prepared for it. At message-author `id` is a message, so its author's stay:
+      /// publish them again to change them.
       invalidate: func(id: option<snowflake>);
       /// Prepares names for guild-member-name or message-author. Updates
-      /// replace the listed memberships. A full invalidate clears them.
+      /// replace the listed memberships and what render answered for them before. A
+      /// full invalidate clears them.
       /// Hosts can evict entries and ask render on a miss.
       publish-members: func(groups: list<member-labels>);
    }

@@ -23,6 +23,7 @@ use super::{
 use crate::{
    Decoration,
    Rendered,
+   WasmDecorator,
    wasm::{
       entities::snowflake,
       lock,
@@ -58,6 +59,36 @@ impl<K: Copy + Hash + Eq, V: PartialEq> Recent<K, V> {
 }
 
 pub(super) type Labels = Recent<(u64, u64), (Option<Arc<Rendered>>, bool)>;
+
+impl Labels {
+   fn forget(&mut self, user: u64) {
+      self.order.retain(|key| {
+         let keep = key.1 != user;
+         if !keep {
+            self.values.remove(key);
+         }
+         keep
+      });
+   }
+}
+
+/// Drops what `decorator` prepared for user `id`, or for everyone, so that
+/// drawing them asks the plugin again.
+pub(super) fn forget(decorator: &WasmDecorator, id: Option<u64>) {
+   // A message's id says nothing about its author's other messages.
+   if id.is_some() && decorator.decoration != Decoration::GuildMemberName {
+      return;
+   }
+   if let Some(registration) = lock(&REGISTRATIONS)
+      .iter_mut()
+      .find(|registration| registration.decorator.id == decorator.id)
+   {
+      match id {
+         Some(user) => registration.members.forget(user),
+         None => registration.members = Labels::default(),
+      }
+   }
+}
 
 /// Some(empty) is a completed answer. Never wait on a plugin or its registry
 /// on the UI thread, or suppress another decorator which still needs render.
@@ -106,10 +137,24 @@ pub fn guild_for_channel(channel: u64) -> Option<u64> {
       .filter(|&guild| guild != 0)
 }
 
+/// Another account can have other roles in the same servers, so what the
+/// platform kept from the last one goes along with the labels.
 pub fn reset_members() {
    *lock(&CHANNELS) = Recent::default();
+   let mut decorators = Vec::new();
    for reg in lock(&REGISTRATIONS).iter_mut() {
       reg.members = Labels::default();
+      if matches!(
+         reg.decorator.decoration,
+         Decoration::GuildMemberName | Decoration::MessageAuthor
+      ) {
+         decorators.push(reg.decorator.clone());
+      }
+   }
+   if let Some(platform) = crate::platform() {
+      for decorator in decorators {
+         platform.redecorate(&decorator, None);
+      }
    }
 }
 
@@ -162,9 +207,12 @@ pub fn observe_channels(event: &str, data: &Value) {
 
 #[cfg(test)]
 mod tests {
+   use std::sync::Weak;
+
    use serde_json::json;
 
    use super::*;
+   use crate::wasm::decorations::Registration;
 
    #[test]
    fn bounded_members_keep_the_same_user_separate_across_guilds() {
@@ -177,6 +225,42 @@ mod tests {
       assert_eq!(labels.order.len(), LIMIT);
       assert!(!labels.values.contains_key(&(1, 1)));
       assert!(labels.values.contains_key(&(2, 1)));
+   }
+
+   #[test]
+   fn a_forgotten_user_is_asked_about_again() {
+      let mut decorator = WasmDecorator {
+         id:         u64::MAX,
+         plugin:     "labels".into(),
+         decoration: Decoration::MessageAuthor,
+         priority:   0,
+         title:      String::new(),
+      };
+      let mut members = Labels::default();
+      for key in [(1, 5), (2, 5), (1, 6)] {
+         members.insert(key, (None, false));
+      }
+      lock(&REGISTRATIONS).push(Registration {
+         decorator: decorator.clone(),
+         session: Weak::new(),
+         tag: 0,
+         members,
+      });
+      let kept = || {
+         lock(&REGISTRATIONS)
+            .iter()
+            .find(|reg| reg.decorator.id == u64::MAX)
+            .map(|reg| (reg.members.values.len(), reg.members.order.clone()))
+      };
+      let all = VecDeque::from([(1, 5), (2, 5), (1, 6)]);
+      forget(&decorator, Some(5));
+      assert_eq!(kept(), Some((3, all)), "that id is a message's");
+      decorator.decoration = Decoration::GuildMemberName;
+      forget(&decorator, Some(5));
+      assert_eq!(kept(), Some((1, VecDeque::from([(1, 6)]))));
+      forget(&decorator, None);
+      assert_eq!(kept(), Some((0, VecDeque::new())));
+      lock(&REGISTRATIONS).retain(|reg| reg.decorator.id != decorator.id);
    }
 
    #[test]

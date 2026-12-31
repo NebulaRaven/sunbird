@@ -35,6 +35,10 @@ impl<V> BoundedCache<V> {
       self.entries.contains_key(&key)
    }
 
+   pub fn iter(&self) -> impl Iterator<Item = (u64, &V)> {
+      self.entries.iter().map(|(&key, (_, value))| (key, value))
+   }
+
    /// A worker may only publish a result if the entry it started from still
    /// exists and has not been replaced. Clearing does not reset revisions.
    pub fn revision(&self, key: u64) -> Option<u64> {

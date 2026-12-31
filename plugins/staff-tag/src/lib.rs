@@ -259,7 +259,7 @@ struct State {
    loading:       bool,
    retries:       HashMap<Target, u8>,
    retrying:      bool,
-   drawn:         HashSet<Target>,
+   drawn:         HashSet<u64>,
    session:       u64,
 }
 
@@ -322,9 +322,7 @@ impl State {
       if self.cache.trim_authors()
          && let Some(chat) = &self.chat
       {
-         self
-            .drawn
-            .retain(|target| matches!(target, Target::Member(_)));
+         self.drawn.clear();
          chat.invalidate(None);
          self.publish(self.cache.keys());
       }
@@ -343,34 +341,21 @@ impl State {
          return;
       }
       self.publish(keys.iter().copied());
-      // A gateway event can refer to hundreds of people the client has
-      // never drawn. Only invalidate rows the host could have cached.
-      let mut users = HashSet::new();
-      self.drawn.retain(|&target| {
+      // The host may not know a message's author, so a new label alone can
+      // miss it. Only invalidate rows the host could have cached.
+      self.drawn.retain(|&id| {
          if !self
             .cache
-            .key(target)
+            .key(Target::Message(id))
             .is_some_and(|key| keys.contains(&key))
          {
             return true;
          }
-         match target {
-            Target::Message(id) => {
-               if let Some(chat) = &self.chat {
-                  chat.invalidate(Some(id));
-               }
-            },
-            Target::Member((_, user)) => {
-               users.insert(user);
-            },
+         if let Some(chat) = &self.chat {
+            chat.invalidate(Some(id));
          }
          false
       });
-      if let Some(members) = &self.members {
-         for user in users {
-            members.invalidate(Some(user));
-         }
-      }
    }
 
    fn reset(&mut self) {
@@ -393,7 +378,9 @@ impl State {
          },
          _ => return None,
       };
-      self.drawn.insert(target);
+      if let Target::Message(id) = target {
+         self.drawn.insert(id);
+      }
       if let Some(key @ (guild, _)) = self.cache.key(target) {
          if guild == 0 {
             return None;
