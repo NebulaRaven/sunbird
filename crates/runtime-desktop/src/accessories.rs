@@ -34,7 +34,7 @@ use phoenix_runtime::{
    GuildMember,
    Piece,
    Rendered,
-   wasm::decorations::members::Published,
+   wasm::decorations::members::Answers,
 };
 use phoenix_sigs::locate::{
    message,
@@ -660,7 +660,7 @@ pub const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
 /// Published author labels take precedence over what the worker last had from
 /// the same decorators, including when those now draw nothing.
-pub fn header_items(message_id: u64, published: Option<Published>) -> Vec<RenderedAccessory> {
+pub fn header_items(message_id: u64, published: Option<Answers>) -> Vec<RenderedAccessory> {
    let mut items: Vec<_> = CACHE
       .read()
       .ok()
@@ -1429,7 +1429,7 @@ mod tests {
          .insert(id, CacheEntry::Pending(cached.into()));
       let text = |labels: Option<Vec<Rendered>>| {
          let published = labels.map(|labels| {
-            Published {
+            Answers {
                labels,
                answered: vec![9],
                complete: false,

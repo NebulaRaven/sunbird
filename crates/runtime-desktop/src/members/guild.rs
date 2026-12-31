@@ -19,7 +19,7 @@ use phoenix_runtime::{
    Rendered,
    wasm::decorations::members::{
       self,
-      Published,
+      Answers,
    },
 };
 
@@ -82,10 +82,10 @@ impl Label {
    }
 }
 
-/// `published` with what `drawn` has from the decorators that didn't answer.
-fn merge(published: &Published, mut drawn: Vec<Label>) -> Vec<Label> {
-   drawn.retain(|label| !published.answered.contains(&label.decorator));
-   drawn.extend(published.labels.iter().map(Label::new));
+/// `answers` with what `drawn` has from the decorators that didn't answer.
+fn merge(answers: &Answers, mut drawn: Vec<Label>) -> Vec<Label> {
+   drawn.retain(|label| !answers.answered.contains(&label.decorator));
+   drawn.extend(answers.labels.iter().map(Label::new));
    // Ids rise in the order decorators register, which settles ties.
    drawn.sort_by_key(|label| (label.item.priority, label.decorator));
    drawn
@@ -134,7 +134,7 @@ impl Rows {
       &mut self,
       user: u64,
       crown: OwnerCrown,
-      published: Option<&Published>,
+      published: Option<&Answers>,
       tx: &mpsc::Sender<u64>,
    ) -> Vec<Label> {
       match published {
@@ -210,22 +210,30 @@ impl Rows {
       })
    }
 
-   /// Whether `items` change what shows, unless `render` was asked for again or
-   /// given up since.
-   fn publish(&mut self, render: PendingRender, items: Vec<Label>) -> bool {
+   /// Whether `answers` change what shows, unless `render` was asked for again
+   /// or given up since. Asks again when a decorator was too busy, since a kept
+   /// row never would.
+   fn publish(&mut self, render: PendingRender, answers: &Answers, tx: &mpsc::Sender<u64>) -> bool {
       let user = render.member.user;
+      let (drawn, answer) = match self.cache.get(user) {
+         Some(cached) if !answers.complete => (cached.items.clone(), Answer::Pending),
+         _ => (Vec::new(), Answer::Ready),
+      };
       let labels = Labels {
          crown: render.crown,
-         items,
-         answer: Answer::Ready,
+         items: merge(answers, drawn),
+         answer,
       };
-      let replaced = self.cache.replace_at(user, render.revision, labels);
-      replaced.is_some_and(|shown| {
-         self
-            .cache
-            .get(user)
-            .is_some_and(|cached| cached.items != shown.items)
-      })
+      let Some(shown) = self.cache.replace_at(user, render.revision, labels) else {
+         return false;
+      };
+      if !answers.complete {
+         let _ = tx.send(user);
+      }
+      self
+         .cache
+         .get(user)
+         .is_some_and(|cached| cached.items != shown.items)
    }
 }
 
@@ -263,9 +271,10 @@ impl GuildMembers {
          return true;
       }
       let (tx, rx) = mpsc::channel();
+      let again = tx.clone();
       if let Err(err) = std::thread::Builder::new()
          .name("sunbird-guild-members".to_owned())
-         .spawn(move || self.render_requests(&rx))
+         .spawn(move || self.render_requests(&rx, &again))
       {
          log::error!("desktop members: guild decoration worker failed: {err}");
          return false;
@@ -313,21 +322,18 @@ impl GuildMembers {
       self.rows.lock().ok()?.lookup(row, user, tx)
    }
 
-   fn render_requests(&self, rx: &mpsc::Receiver<u64>) {
+   fn render_requests(&self, rx: &mpsc::Receiver<u64>, tx: &mpsc::Sender<u64>) {
       while let Ok(first) = rx.recv() {
          let mut changed = false;
          for user in batch(first, rx) {
             let Some(render) = self.rows.lock().ok().and_then(|rows| rows.pending(user)) else {
                continue;
             };
-            let items = phoenix_runtime::wasm_decorate_member(render.member, render.crown)
-               .iter()
-               .map(Label::new)
-               .collect::<Vec<_>>();
+            let answers = phoenix_runtime::wasm_decorate_member(render.member, render.crown);
             changed |= self
                .rows
                .lock()
-               .is_ok_and(|mut rows| rows.publish(render, items));
+               .is_ok_and(|mut rows| rows.publish(render, &answers, tx));
          }
          if changed {
             Place::Members.redraw();
@@ -344,7 +350,7 @@ mod tests {
       GuildMember,
       OwnerCrown,
       Rendered,
-      wasm::decorations::members::Published,
+      wasm::decorations::members::Answers,
    };
 
    use super::{
@@ -368,9 +374,18 @@ mod tests {
       }
    }
 
+   /// The only decorator's answer.
+   fn answered(labels: Vec<Rendered>) -> Answers {
+      Answers {
+         labels,
+         answered: vec![9],
+         complete: true,
+      }
+   }
+
    #[test]
    fn a_published_label_replaces_only_what_its_decorator_drew() {
-      let published = Published {
+      let published = Answers {
          labels:   vec![label(2, 0)],
          answered: vec![2, 5],
          complete: false,
@@ -399,13 +414,13 @@ mod tests {
       assert!(rows.lookup(ROW, user, &tx).is_none());
       let second = rows.pending(user).unwrap();
       assert_eq!(second.member.guild, b);
-      let items = vec![Label::new(&label(9, 0))];
-      assert!(!rows.publish(first, items.clone()));
-      assert!(rows.publish(second, items.clone()));
+      let answers = answered(vec![label(9, 0)]);
+      assert!(!rows.publish(first, &answers, &tx));
+      assert!(rows.publish(second, &answers, &tx));
       rows.select(Some(a));
       assert!(rows.lookup(ROW, user, &tx).is_none());
       assert_eq!(rows.pending(user).unwrap().member.guild, a);
-      assert!(!rows.publish(first, items));
+      assert!(!rows.publish(first, &answers, &tx));
    }
 
    #[test]
@@ -415,22 +430,22 @@ mod tests {
       let user = MIN_SNOWFLAKE + 1;
       let plain = Row::Member(OwnerCrown::Absent);
       let crowned = Row::Member(OwnerCrown::Drawn);
-      let items = vec![Label::new(&label(9, 0))];
+      let answers = answered(vec![label(9, 0)]);
       rows.select(Some(MIN_SNOWFLAKE));
       assert!(rows.lookup(plain, user, &tx).is_none());
       let first = rows.pending(user).unwrap();
       assert_eq!(first.crown, OwnerCrown::Absent);
-      assert!(rows.publish(first, items.clone()));
+      assert!(rows.publish(first, &answers, &tx));
       assert!(rows.lookup(plain, user, &tx).is_some());
       assert!(rows.lookup(crowned, user, &tx).is_none());
       let second = rows.pending(user).unwrap();
       assert_eq!(second.crown, OwnerCrown::Drawn);
       assert!(rows.lookup(crowned, user, &tx).is_none());
       assert!(rows.lookup(plain, user, &tx).is_none());
-      assert!(!rows.publish(second, items.clone()));
+      assert!(!rows.publish(second, &answers, &tx));
       let third = rows.pending(user).unwrap();
       assert_eq!(third.crown, OwnerCrown::Absent);
-      assert!(rows.publish(third, items));
+      assert!(rows.publish(third, &answers, &tx));
       assert_eq!(rx.try_iter().count(), 3);
    }
 
@@ -440,7 +455,7 @@ mod tests {
       let (tx, rx) = mpsc::channel();
       let (guild, user) = (MIN_SNOWFLAKE, MIN_SNOWFLAKE + 2);
       let member = GuildMember { guild, user };
-      let items = vec![Label::new(&label(9, 0))];
+      let answers = answered(vec![label(9, 0)]);
       rows.select(Some(guild));
       assert!(rows.lookup(ROW, user, &tx).is_none());
       let first = rows.pending(user).unwrap();
@@ -452,17 +467,17 @@ mod tests {
          guild,
          user: user + 1,
       }]));
-      assert!(rows.publish(first, items));
+      assert!(rows.publish(first, &answers, &tx));
       assert!(rows.published(&[member]));
       // What showed stays until the worker answers again.
       assert!(rows.lookup(ROW, user, &tx).is_some());
       let second = rows.pending(user).unwrap();
       // Nor may an answer still on its way take its place.
       assert!(rows.published(&[member]));
-      assert!(!rows.publish(second, Vec::new()));
+      assert!(!rows.publish(second, &answered(Vec::new()), &tx));
       assert!(rows.lookup(ROW, user, &tx).is_some());
       let third = rows.pending(user).unwrap();
-      assert!(rows.publish(third, Vec::new()));
+      assert!(rows.publish(third, &answered(Vec::new()), &tx));
       assert!(rows.lookup(ROW, user, &tx).is_none());
       assert_eq!(rx.try_iter().count(), 3);
    }
@@ -473,11 +488,7 @@ mod tests {
       let (tx, rx) = mpsc::channel();
       let (guild, user, crown) = (MIN_SNOWFLAKE, MIN_SNOWFLAKE + 2, OwnerCrown::Unknown);
       let member = GuildMember { guild, user };
-      let published = Published {
-         labels:   vec![label(9, 0)],
-         answered: vec![9],
-         complete: true,
-      };
+      let published = answered(vec![label(9, 0)]);
       rows.select(Some(guild));
       assert!(!rows.published(&[member]));
       assert_eq!(rows.labels(user, crown, Some(&published), &tx).len(), 1);
@@ -486,8 +497,56 @@ mod tests {
       assert!(rx.try_recv().is_err());
       assert_eq!(rows.labels(user, crown, None, &tx).len(), 1);
       let render = rows.pending(user).unwrap();
-      assert!(!rows.publish(render, vec![Label::new(&label(9, 0))]));
+      assert!(!rows.publish(render, &published, &tx));
       assert_eq!(rx.try_iter().count(), 1);
+   }
+
+   #[test]
+   fn a_busy_decorator_keeps_its_label_and_is_asked_again() {
+      let mut rows = Rows::new();
+      let (tx, rx) = mpsc::channel();
+      let (guild, user) = (MIN_SNOWFLAKE, MIN_SNOWFLAKE + 2);
+      let drawn = |rows: &Rows| {
+         rows
+            .cache
+            .get(user)
+            .unwrap()
+            .items
+            .iter()
+            .map(|label| label.decorator)
+            .collect::<Vec<_>>()
+      };
+      let busy = Answers {
+         complete: false,
+         ..answered(vec![label(9, 0)])
+      };
+      rows.select(Some(guild));
+      assert!(rows.lookup(ROW, user, &tx).is_none());
+      assert_eq!(rx.try_iter().count(), 1);
+      let first = rows.pending(user).unwrap();
+      // The other one's label needn't wait.
+      assert!(rows.publish(first, &busy, &tx));
+      assert_eq!(drawn(&rows), [9]);
+      assert_eq!(rx.try_iter().collect::<Vec<_>>(), [user]);
+      let both = Answers {
+         labels:   vec![label(4, 0), label(9, 0)],
+         answered: vec![4, 9],
+         complete: true,
+      };
+      let second = rows.pending(user).unwrap();
+      assert!(rows.publish(second, &both, &tx));
+      assert!(rows.pending(user).is_none());
+      assert!(rows.published(&[GuildMember { guild, user }]));
+      assert!(rows.lookup(ROW, user, &tx).is_some());
+      assert_eq!(rx.try_iter().count(), 1);
+      let third = rows.pending(user).unwrap();
+      assert!(!rows.publish(third, &busy, &tx));
+      assert_eq!(drawn(&rows), [4, 9]);
+      // Nobody waits for the last server's answers.
+      rows.select(None);
+      assert_eq!(rx.try_iter().count(), 1);
+      assert!(!rows.publish(third, &busy, &tx));
+      assert!(rx.try_recv().is_err());
    }
 
    #[test]
@@ -502,7 +561,7 @@ mod tests {
       assert!(rows.lookup(ROW, user, &tx).is_none());
       assert_eq!(rx.try_recv().unwrap(), user);
       let render = rows.pending(user).unwrap();
-      assert!(rows.publish(render, vec![Label::new(&label(9, 0))]));
+      assert!(rows.publish(render, &answered(vec![label(9, 0)]), &tx));
       assert!(rows.lookup(ROW, user, &tx).is_some());
       assert!(rows.lookup(Row::User, user, &tx).is_none());
       rows.select(None);

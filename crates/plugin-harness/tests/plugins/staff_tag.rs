@@ -46,7 +46,7 @@ fn first_drawn(server: Server, user: User) -> Vec<Rendered> {
       guild: server.id(),
       user:  user.id(),
    };
-   phoenix_runtime::wasm_decorate_member(member, OwnerCrown::Unknown)
+   phoenix_runtime::wasm_decorate_member(member, OwnerCrown::Unknown).labels
 }
 
 /// The labels the host holds for `user`, none being an answer as well.

@@ -101,9 +101,9 @@ pub(super) fn forget(decorator: &WasmDecorator, id: Option<u64>) {
    }
 }
 
-/// What decorators prepared for one person's name.
+/// What the decorators at one place answered for one item.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Published {
+pub struct Answers {
    pub labels:   Vec<Rendered>,
    /// The decorators that answered, including those without a label.
    pub answered: Vec<u64>,
@@ -114,7 +114,7 @@ pub struct Published {
 /// None when no decorator answered. Never wait on a plugin or its registry on
 /// the UI thread, or suppress another decorator which still needs render.
 #[must_use]
-pub fn published(at: Decoration, member: GuildMember, crown: OwnerCrown) -> Option<Published> {
+pub fn published(at: Decoration, member: GuildMember, crown: OwnerCrown) -> Option<Answers> {
    if member.guild == 0 || !active(at) {
       return None;
    }
@@ -126,8 +126,8 @@ fn answers(
    at: Decoration,
    member: GuildMember,
    crown: OwnerCrown,
-) -> Option<Published> {
-   let mut found = Published {
+) -> Option<Answers> {
+   let mut found = Answers {
       labels:   Vec::new(),
       answered: Vec::new(),
       complete: true,
@@ -250,10 +250,10 @@ mod tests {
    use serde_json::json;
 
    use super::{
+      Answers,
       LIMIT,
       Labels,
       Prepared,
-      Published,
       Recent,
       add_guild,
       answers,
@@ -331,7 +331,7 @@ mod tests {
          }
          registration(id, at, members)
       });
-      let mut published = Published {
+      let mut published = Answers {
          labels:   vec![label],
          answered: vec![2, 3],
          complete: false,

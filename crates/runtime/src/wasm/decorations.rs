@@ -27,6 +27,7 @@ use crate::{
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
+      decorations::members::Answers,
       imports::refusal,
       lock,
       session::{
@@ -265,7 +266,11 @@ fn settle<T>(decorators: Vec<u64>, mut ask: impl FnMut(u64) -> Result<Option<T>,
 /// What each plugin decorating at `decoration` draws for `id`, by priority.
 /// Blocks on each plugin, and on a busy one more than once.
 #[must_use]
-pub fn render(decoration: Decoration, id: u64, member: Option<ui::MemberContext>) -> Vec<Rendered> {
+pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
+   render_with(decoration, id, None).labels
+}
+
+fn render_with(decoration: Decoration, id: u64, member: Option<ui::MemberContext>) -> Answers {
    // Plugins may register or drop decorators, so the lock goes before calling
    // them.
    let decorators = lock(&REGISTRATIONS)
@@ -273,16 +278,34 @@ pub fn render(decoration: Decoration, id: u64, member: Option<ui::MemberContext>
       .filter(|registration| registration.decorator.decoration == decoration)
       .map(|registration| registration.decorator.id)
       .collect::<Vec<_>>();
-   let mut drawn = settle(decorators, |decorator| {
+   gather(decorators, |decorator| {
       render_one_with(decorator, id, true, member)
+   })
+}
+
+/// [`settle`] with which of `decorators` answered.
+fn gather(
+   decorators: Vec<u64>,
+   mut draw: impl FnMut(u64) -> Result<Option<Rendered>, Busy>,
+) -> Answers {
+   let asked = decorators.len();
+   let mut answered = Vec::new();
+   let mut labels = settle(decorators, |decorator| {
+      let rendered = draw(decorator)?;
+      answered.push(decorator);
+      Ok(rendered)
    });
-   drawn.sort_by_key(|rendered| rendered.priority);
-   drawn
+   labels.sort_by_key(|rendered| rendered.priority);
+   Answers {
+      labels,
+      complete: answered.len() == asked,
+      answered,
+   }
 }
 
 /// [`render`] for `member`'s row in their server's member list.
 #[must_use]
-pub fn render_member(member: GuildMember, crown: OwnerCrown) -> Vec<Rendered> {
+pub fn render_member(member: GuildMember, crown: OwnerCrown) -> Answers {
    let context = ui::MemberContext {
       guild:       member.guild,
       owner_crown: match crown {
@@ -291,7 +314,7 @@ pub fn render_member(member: GuildMember, crown: OwnerCrown) -> Vec<Rendered> {
          OwnerCrown::Drawn => Some(true),
       },
    };
-   render(Decoration::GuildMemberName, member.user, Some(context))
+   render_with(Decoration::GuildMemberName, member.user, Some(context))
 }
 
 /// The session and plugin tag of `decorator`, while it is registered.
@@ -531,5 +554,36 @@ mod tests {
       });
       assert_eq!(drawn, [2]);
       assert_eq!(asks, BUSY_TRIES);
+   }
+
+   #[test]
+   fn a_busy_decorator_is_told_from_one_without_a_label() {
+      let drawn = |decorator| {
+         Rendered {
+            priority: 0,
+            pieces: Vec::new(),
+            tint: None,
+            decorator,
+         }
+      };
+      let answers = |busy| {
+         gather(vec![1, 2, 3], move |decorator| {
+            match decorator {
+               1 if busy => Err(Busy),
+               2 => Ok(None),
+               _ => Ok(Some(drawn(decorator))),
+            }
+         })
+      };
+      assert_eq!(answers(false), Answers {
+         labels:   vec![drawn(1), drawn(3)],
+         answered: vec![1, 2, 3],
+         complete: true,
+      });
+      assert_eq!(answers(true), Answers {
+         labels:   vec![drawn(3)],
+         answered: vec![2, 3],
+         complete: false,
+      });
    }
 }

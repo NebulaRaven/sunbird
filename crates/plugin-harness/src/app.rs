@@ -2728,7 +2728,7 @@ impl App {
          guild: server.0,
          user:  user.0,
       };
-      self.draw_twice(|| phoenix_runtime::wasm_decorate_member(member, crown))
+      self.draw_twice(|| phoenix_runtime::wasm_decorate_member(member, crown).labels)
    }
 
    /// Whether a decorator asked the host to redraw this particular row, or
