@@ -673,6 +673,30 @@ scenario!(refreshes_both_places_when_permissions_change, |app| {
    assert_eq!(beside(app, server, user), NO_TAGS);
 });
 
+scenario!(labels_a_new_member_once_their_role_is_created, |app| {
+   let server = app.server();
+   let user = app.user();
+   let guild = server.id().to_string();
+   app.gateway(
+      Event::MessageCreate,
+      &Message::new(900).by(user.id()).in_server(server),
+   );
+   app.gateway_json(
+      Event::GuildMemberAdd,
+      &json!({"guild_id": guild, "user": {"id": user.id().to_string()}, "roles": ["10"]})
+         .to_string(),
+   );
+   assert_eq!(chat(app, 900), NO_TAGS);
+   assert_eq!(beside(app, server, user), NO_TAGS);
+   app.gateway_json(
+      Event::GuildRoleCreate,
+      &json!({"guild_id": guild, "role": {"id": "10", "permissions": "8"}}).to_string(),
+   );
+   assert_eq!(chat(app, 900), ["ADMIN"]);
+   assert_eq!(beside(app, server, user), ["ADMIN"]);
+   assert_eq!(app.raw_requests(), []);
+});
+
 scenario!(moves_the_label_when_ownership_changes, |app| {
    let server = app.server();
    let (former, next) = (app.user(), app.user());
