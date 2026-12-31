@@ -61,6 +61,14 @@ impl<V> BoundedCache<V> {
       None
    }
 
+   /// Changes an entry in place, which keeps out a result started before.
+   pub fn revise(&mut self, key: u64) -> Option<&mut V> {
+      let (revision, value) = self.entries.get_mut(&key)?;
+      self.next = self.next.wrapping_add(1);
+      *revision = self.next;
+      Some(value)
+   }
+
    /// Publish a result without changing the render's revision.
    pub fn replace_at(&mut self, key: u64, revision: u64, value: V) -> Option<V> {
       let (current, old) = self.entries.get_mut(&key)?;
@@ -124,6 +132,10 @@ mod tests {
       assert_eq!(cache.replace_at(1, first, 15), Some(10));
       cache.insert(1, 11);
       assert_eq!(cache.replace_at(1, first, 99), None);
+      let second = cache.revision(1).unwrap();
+      *cache.revise(1).unwrap() = 12;
+      assert_eq!(cache.replace_at(1, second, 99), None);
+      assert_eq!(cache.get(1), Some(&12));
       cache.insert(2, 20);
       assert_eq!(cache.revision(1), None);
       cache.clear();

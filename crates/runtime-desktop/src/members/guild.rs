@@ -38,14 +38,25 @@ use crate::{
 };
 
 struct Rows {
-   guild:  Option<u64>,
-   labels: BoundedCache<Labels>,
+   guild: Option<u64>,
+   cache: BoundedCache<Labels>,
 }
 
+/// Kept for every user a row drew, so that others need no redraw.
 struct Labels {
-   crown: OwnerCrown,
-   /// An empty vector is a completed render without a label. None is in flight.
-   items: Option<Vec<Label>>,
+   crown:  OwnerCrown,
+   /// Shown until the worker answers.
+   items:  Vec<Label>,
+   answer: Answer,
+}
+
+/// The worker's answer for a user.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+   /// The next row to draw them asks for it.
+   Outdated,
+   Pending,
+   Ready,
 }
 
 /// A row the worker still has to answer for.
@@ -56,7 +67,7 @@ struct PendingRender {
    crown:    OwnerCrown,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Label {
    decorator: u64,
    item:      RenderedAccessory,
@@ -83,8 +94,8 @@ fn merge(published: &Published, mut drawn: Vec<Label>) -> Vec<Label> {
 impl Rows {
    fn new() -> Self {
       Self {
-         guild:  None,
-         labels: BoundedCache::new(MAX_CACHE_ENTRIES),
+         guild: None,
+         cache: BoundedCache::new(MAX_CACHE_ENTRIES),
       }
    }
 
@@ -95,7 +106,7 @@ impl Rows {
       }
       self.guild = guild;
       // Clearing preserves the revision counter, including on A -> B -> A.
-      self.labels.clear();
+      self.cache.clear();
       true
    }
 
@@ -112,47 +123,81 @@ impl Rows {
          guild: self.guild?,
          user,
       };
-      // A publication supersedes even a completed worker result. In particular,
-      // an empty answer may revoke a label or hide a duplicate native crown.
-      let labels = match members::published(Decoration::GuildMemberName, member, crown) {
-         Some(published) if published.complete => merge(&published, Vec::new()),
-         Some(published) => merge(&published, self.drawn(user, crown, tx)),
-         None => self.drawn(user, crown, tx),
-      };
+      let published = members::published(Decoration::GuildMemberName, member, crown);
+      let labels = self.labels(user, crown, published.as_ref(), tx);
       (!labels.is_empty()).then(|| labels.into_iter().map(|label| label.item).collect())
    }
 
-   /// What the worker drew for `user`, asking it when that is unknown.
+   /// A publication supersedes even a completed worker result. In particular,
+   /// an empty answer may revoke a label or hide a duplicate native crown.
+   fn labels(
+      &mut self,
+      user: u64,
+      crown: OwnerCrown,
+      published: Option<&Published>,
+      tx: &mpsc::Sender<u64>,
+   ) -> Vec<Label> {
+      match published {
+         Some(published) if published.complete => {
+            let items = merge(published, Vec::new());
+            self.cache.insert(user, Labels {
+               crown,
+               items: items.clone(),
+               answer: Answer::Outdated,
+            });
+            items
+         },
+         Some(published) => merge(published, self.drawn(user, crown, tx)),
+         None => self.drawn(user, crown, tx),
+      }
+   }
+
+   /// What the worker drew for `user`, or what showed before when it has to be
+   /// asked.
    fn drawn(&mut self, user: u64, crown: OwnerCrown, tx: &mpsc::Sender<u64>) -> Vec<Label> {
-      if let Some(cached) = self.labels.get(user)
+      let mut items = Vec::new();
+      if let Some(cached) = self.cache.get(user)
          && cached.crown == crown
       {
-         return cached.items.clone().unwrap_or_default();
+         items.clone_from(&cached.items);
+         if cached.answer != Answer::Outdated {
+            return items;
+         }
       }
       if tx.send(user).is_ok() {
-         self.labels.insert(user, Labels { crown, items: None });
+         self.cache.insert(user, Labels {
+            crown,
+            items: items.clone(),
+            answer: Answer::Pending,
+         });
       } else {
          log::error!("desktop members: guild decoration worker stopped");
       }
-      Vec::new()
+      items
    }
 
-   /// A worker's older answer would come back once a label is evicted. False
-   /// when none of `members` are in the server showing.
+   /// Has the worker asked again about `user`, whose older answer would come
+   /// back once a label is evicted. False when no row drew them.
+   fn outdate(&mut self, user: u64) -> bool {
+      let Some(cached) = self.cache.revise(user) else {
+         return false;
+      };
+      cached.answer = Answer::Outdated;
+      true
+   }
+
+   /// False when no row drew any of `members`.
    fn published(&mut self, members: &[GuildMember]) -> bool {
-      let mut showing = false;
+      let mut drawn = false;
       for &GuildMember { guild, user } in members {
-         if self.guild == Some(guild) {
-            self.labels.remove(user);
-            showing = true;
-         }
+         drawn |= self.guild == Some(guild) && self.outdate(user);
       }
-      showing
+      drawn
    }
 
    fn pending(&self, user: u64) -> Option<PendingRender> {
-      let cached = self.labels.get(user)?;
-      if cached.items.is_some() {
+      let cached = self.cache.get(user)?;
+      if cached.answer != Answer::Pending {
          return None;
       }
       Some(PendingRender {
@@ -160,21 +205,27 @@ impl Rows {
             guild: self.guild?,
             user,
          },
-         revision: self.labels.revision(user)?,
+         revision: self.cache.revision(user)?,
          crown:    cached.crown,
       })
    }
 
-   /// False when `render` was asked for again or given up since.
+   /// Whether `items` change what shows, unless `render` was asked for again or
+   /// given up since.
    fn publish(&mut self, render: PendingRender, items: Vec<Label>) -> bool {
+      let user = render.member.user;
       let labels = Labels {
          crown: render.crown,
-         items: Some(items),
+         items,
+         answer: Answer::Ready,
       };
-      self
-         .labels
-         .replace_at(render.member.user, render.revision, labels)
-         .is_some()
+      let replaced = self.cache.replace_at(user, render.revision, labels);
+      replaced.is_some_and(|shown| {
+         self
+            .cache
+            .get(user)
+            .is_some_and(|cached| cached.items != shown.items)
+      })
    }
 }
 
@@ -228,21 +279,20 @@ impl GuildMembers {
       }
    }
 
-   pub fn clear_cache(&self) {
-      if let Ok(mut rows) = self.rows.lock() {
-         rows.labels.clear();
-      }
-   }
-
    pub fn redecorate(&self, user: Option<u64>) {
-      if let Some(user) = user {
-         if let Ok(mut rows) = self.rows.lock() {
-            rows.labels.remove(user);
-         }
+      let Ok(mut rows) = self.rows.lock() else {
+         return;
+      };
+      let drawn = if let Some(user) = user {
+         rows.outdate(user)
       } else {
-         self.clear_cache();
+         rows.cache.clear();
+         true
+      };
+      drop(rows);
+      if drawn {
+         Place::Members.redraw();
       }
-      Place::Members.redraw();
    }
 
    pub fn published(&self, members: &[GuildMember]) {
@@ -274,12 +324,10 @@ impl GuildMembers {
                .iter()
                .map(Label::new)
                .collect::<Vec<_>>();
-            let visible = !items.is_empty();
-            let published = self
+            changed |= self
                .rows
                .lock()
                .is_ok_and(|mut rows| rows.publish(render, items));
-            changed |= visible && published;
          }
          if changed {
             Place::Members.redraw();
@@ -351,12 +399,13 @@ mod tests {
       assert!(rows.lookup(ROW, user, &tx).is_none());
       let second = rows.pending(user).unwrap();
       assert_eq!(second.member.guild, b);
-      assert!(!rows.publish(first, vec![]));
-      assert!(rows.publish(second, vec![]));
+      let items = vec![Label::new(&label(9, 0))];
+      assert!(!rows.publish(first, items.clone()));
+      assert!(rows.publish(second, items.clone()));
       rows.select(Some(a));
       assert!(rows.lookup(ROW, user, &tx).is_none());
       assert_eq!(rows.pending(user).unwrap().member.guild, a);
-      assert!(!rows.publish(first, vec![]));
+      assert!(!rows.publish(first, items));
    }
 
    #[test]
@@ -366,21 +415,22 @@ mod tests {
       let user = MIN_SNOWFLAKE + 1;
       let plain = Row::Member(OwnerCrown::Absent);
       let crowned = Row::Member(OwnerCrown::Drawn);
+      let items = vec![Label::new(&label(9, 0))];
       rows.select(Some(MIN_SNOWFLAKE));
       assert!(rows.lookup(plain, user, &tx).is_none());
       let first = rows.pending(user).unwrap();
       assert_eq!(first.crown, OwnerCrown::Absent);
-      assert!(rows.publish(first, vec![Label::new(&label(9, 0))]));
+      assert!(rows.publish(first, items.clone()));
       assert!(rows.lookup(plain, user, &tx).is_some());
       assert!(rows.lookup(crowned, user, &tx).is_none());
       let second = rows.pending(user).unwrap();
       assert_eq!(second.crown, OwnerCrown::Drawn);
       assert!(rows.lookup(crowned, user, &tx).is_none());
       assert!(rows.lookup(plain, user, &tx).is_none());
-      assert!(!rows.publish(second, vec![]));
+      assert!(!rows.publish(second, items.clone()));
       let third = rows.pending(user).unwrap();
       assert_eq!(third.crown, OwnerCrown::Absent);
-      assert!(rows.publish(third, vec![]));
+      assert!(rows.publish(third, items));
       assert_eq!(rx.try_iter().count(), 3);
    }
 
@@ -390,6 +440,7 @@ mod tests {
       let (tx, rx) = mpsc::channel();
       let (guild, user) = (MIN_SNOWFLAKE, MIN_SNOWFLAKE + 2);
       let member = GuildMember { guild, user };
+      let items = vec![Label::new(&label(9, 0))];
       rows.select(Some(guild));
       assert!(rows.lookup(ROW, user, &tx).is_none());
       let first = rows.pending(user).unwrap();
@@ -397,20 +448,46 @@ mod tests {
          guild: guild + 1,
          user,
       }]));
-      assert!(rows.published(&[GuildMember {
+      assert!(!rows.published(&[GuildMember {
          guild,
          user: user + 1,
       }]));
-      assert!(rows.publish(first, vec![Label::new(&label(9, 0))]));
-      assert!(rows.lookup(ROW, user, &tx).is_some());
+      assert!(rows.publish(first, items));
       assert!(rows.published(&[member]));
-      assert!(rows.lookup(ROW, user, &tx).is_none());
+      // What showed stays until the worker answers again.
+      assert!(rows.lookup(ROW, user, &tx).is_some());
       let second = rows.pending(user).unwrap();
       // Nor may an answer still on its way take its place.
       assert!(rows.published(&[member]));
-      assert!(!rows.publish(second, vec![Label::new(&label(9, 0))]));
+      assert!(!rows.publish(second, Vec::new()));
+      assert!(rows.lookup(ROW, user, &tx).is_some());
+      let third = rows.pending(user).unwrap();
+      assert!(rows.publish(third, Vec::new()));
       assert!(rows.lookup(ROW, user, &tx).is_none());
       assert_eq!(rx.try_iter().count(), 3);
+   }
+
+   #[test]
+   fn only_members_a_row_drew_need_a_redraw() {
+      let mut rows = Rows::new();
+      let (tx, rx) = mpsc::channel();
+      let (guild, user, crown) = (MIN_SNOWFLAKE, MIN_SNOWFLAKE + 2, OwnerCrown::Unknown);
+      let member = GuildMember { guild, user };
+      let published = Published {
+         labels:   vec![label(9, 0)],
+         answered: vec![9],
+         complete: true,
+      };
+      rows.select(Some(guild));
+      assert!(!rows.published(&[member]));
+      assert_eq!(rows.labels(user, crown, Some(&published), &tx).len(), 1);
+      assert!(rows.published(&[member]));
+      // The worker is asked once its decorator has no answer any more.
+      assert!(rx.try_recv().is_err());
+      assert_eq!(rows.labels(user, crown, None, &tx).len(), 1);
+      let render = rows.pending(user).unwrap();
+      assert!(!rows.publish(render, vec![Label::new(&label(9, 0))]));
+      assert_eq!(rx.try_iter().count(), 1);
    }
 
    #[test]
