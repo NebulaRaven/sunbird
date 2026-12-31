@@ -267,7 +267,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
 static AUTHOR_TEXT: OnceLock<()> = OnceLock::new();
 
-/// A header can accept text only with both a name hook and a text builder.
+/// A header can accept text only with both a name hook and a text builder. The
+/// arm64 header takes icons alone.
 pub fn has_author_text() -> bool {
    AUTHOR_TEXT.get().is_some()
 }
@@ -1379,10 +1380,7 @@ pub mod arm64 {
             tints,
          }
       };
-      let has_text = symbols.nodes.text.is_some();
-      if SYMBOLS.set(symbols).is_ok() && has_text {
-         let _ = super::AUTHOR_TEXT.set(());
-      }
+      let _ = SYMBOLS.set(symbols);
       CHILD_NODE_ADDR.store(header.child_node, std::sync::atomic::Ordering::Release);
       log::info!(
          "desktop headers: hooked name @ {:#x} and child_node @ {:#x}",
