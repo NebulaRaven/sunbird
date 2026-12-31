@@ -323,13 +323,19 @@ enum CacheEntry {
    Pending(Vec<RenderedAccessory>),
    /// What JS plugins drew, shown while the worker asks wasm decorators.
    Partial(Vec<RenderedAccessory>),
+   /// What the worker drew while a plugin with author labels was busy, whose
+   /// older ones stay until the worker has asked it again.
+   Unanswered(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
 }
 
 impl CacheEntry {
    fn shown(&self) -> &[RenderedAccessory] {
       match self {
-         Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
+         Self::Pending(items)
+         | Self::Partial(items)
+         | Self::Unanswered(items)
+         | Self::Ready(items) => items,
       }
    }
 }
@@ -367,11 +373,10 @@ pub fn active() -> bool {
    ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
 }
 
-/// The places wasm decorators draw on a message.
-const MESSAGE_PLACES: [Decoration; 11] = [
+/// The places wasm decorators draw on a message, besides its author's name.
+const MESSAGE_PLACES: [Decoration; 10] = [
    Decoration::MessageContent,
    Decoration::MessageHeader,
-   Decoration::MessageAuthor,
    Decoration::TimeoutTooltip,
    Decoration::MessageContentMarkup,
    Decoration::MessageText,
@@ -385,6 +390,7 @@ const MESSAGE_PLACES: [Decoration; 11] = [
 fn wasm_active() -> bool {
    MESSAGE_PLACES
       .into_iter()
+      .chain([Decoration::MessageAuthor])
       .any(phoenix_runtime::wasm_decorates)
 }
 
@@ -468,8 +474,12 @@ fn publish(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> boo
       if !matches!(map.get(message_id), Some(CacheEntry::Pending(_))) {
          return false;
       }
-      let entry = settled(items, wasm_after);
-      let previous = map.replace_at(message_id, revision, entry);
+      let entry = if wasm_after {
+         CacheEntry::Partial
+      } else {
+         CacheEntry::Ready
+      };
+      let previous = map.replace_at(message_id, revision, settled(items, entry));
       previous.is_some_and(|old| Some(&old) != map.get(message_id))
    });
    if changed && wasm_after {
@@ -478,9 +488,12 @@ fn publish(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> boo
    changed
 }
 
-fn settled(mut items: Vec<RenderedAccessory>, wasm_after: bool) -> CacheEntry {
+fn settled(
+   mut items: Vec<RenderedAccessory>,
+   entry: fn(Vec<RenderedAccessory>) -> CacheEntry,
+) -> CacheEntry {
    items.sort_by_key(|a| a.priority);
-   if wasm_after { CacheEntry::Partial(items) } else { CacheEntry::Ready(items) }
+   entry(items)
 }
 
 pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) {
@@ -511,14 +524,16 @@ pub fn add_resolved(
    let sync = if pending { sync() } else { Vec::new() };
    let wasm_after = pending && wasm_active();
    let changed = CACHE.write().is_ok_and(|mut map| {
-      let (mut items, partial) = match map.get(message_id) {
-         Some(CacheEntry::Ready(items)) => (items.clone(), false),
-         Some(CacheEntry::Partial(items)) => (items.clone(), true),
-         Some(CacheEntry::Pending(_)) => (sync, wasm_after),
+      let (mut items, entry): (_, fn(_) -> _) = match map.get(message_id) {
+         Some(CacheEntry::Ready(items)) => (items.clone(), CacheEntry::Ready),
+         Some(CacheEntry::Unanswered(items)) => (items.clone(), CacheEntry::Unanswered),
+         Some(CacheEntry::Partial(items)) => (items.clone(), CacheEntry::Partial),
+         Some(CacheEntry::Pending(_)) if wasm_after => (sync, CacheEntry::Partial),
+         Some(CacheEntry::Pending(_)) => (sync, CacheEntry::Ready),
          None => return false,
       };
       items.push(item);
-      map.replace_at(message_id, revision, settled(items, partial))
+      map.replace_at(message_id, revision, settled(items, entry))
          .is_some()
    });
    if changed && wasm_after {
@@ -529,19 +544,83 @@ pub fn add_resolved(
    }
 }
 
-/// Settles a `Pending` or `Partial` entry with what the worker drew, on top
-/// of the JS results a `Partial` holds by now. True when what the row shows
+/// Settles an entry with what the worker drew, on top of the results of this
+/// render it holds by now. Labels it still shows from a decorator missing in
+/// `author` stay while `tx` has it asked again. True when what the row shows
 /// changed.
-fn complete(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
+fn complete(
+   message_id: u64,
+   items: Vec<RenderedAccessory>,
+   author: Answers,
+   revision: u64,
+   tx: &mpsc::Sender<u64>,
+) -> bool {
+   let labels = author_items(author.labels, message_id);
    CACHE.write().is_ok_and(|mut map| {
-      let items = match map.get(message_id) {
-         Some(CacheEntry::Pending(_)) => items,
-         Some(CacheEntry::Partial(js)) => js.iter().cloned().chain(items).collect(),
+      let mut drawn = match map.get(message_id) {
+         Some(CacheEntry::Pending(_)) if author.complete => Vec::new(),
+         Some(CacheEntry::Pending(shown)) => {
+            shown
+               .iter()
+               .filter(|item| item.header == Header::Author)
+               .cloned()
+               .collect()
+         },
+         Some(CacheEntry::Partial(held) | CacheEntry::Unanswered(held)) => held.clone(),
          _ => return false,
       };
-      let previous = map.replace_at(message_id, revision, settled(items, false));
-      previous.is_some_and(|old| map.get(message_id).is_some_and(|new| old.shown() != new.shown()))
+      let entry = if author.complete {
+         CacheEntry::Ready
+      } else {
+         CacheEntry::Unanswered
+      };
+      drawn.extend(items);
+      drawn = with_author(drawn, labels, &author.answered);
+      let Some(old) = map.replace_at(message_id, revision, settled(drawn, entry)) else {
+         return false;
+      };
+      if !author.complete {
+         let _ = tx.send(message_id);
+      }
+      map.get(message_id)
+         .is_some_and(|new| old.shown() != new.shown())
    })
+}
+
+fn author_items(labels: Vec<Rendered>, message_id: u64) -> Vec<RenderedAccessory> {
+   let mut items = Vec::new();
+   for label in labels {
+      RenderedAccessory::extend_message(&mut items, Decoration::MessageAuthor, label, message_id);
+   }
+   items
+}
+
+/// `items` with the author `labels` of the decorators in `answered`, in place
+/// of those they drew before.
+fn with_author(
+   mut items: Vec<RenderedAccessory>,
+   labels: Vec<RenderedAccessory>,
+   answered: &[u64],
+) -> Vec<RenderedAccessory> {
+   items.retain(|item| {
+      // Only a tint has no owner, and an author's alone draws nothing.
+      item.header != Header::Author
+         || item
+            .owner
+            .is_some_and(|owner| !answered.contains(&owner.decorator))
+   });
+   items.extend(labels);
+   // When priorities tie: header, author, mark, with the authors in the order
+   // their decorators registered.
+   items.sort_by_key(|item| {
+      let author = item.owner.filter(|_| item.header == Header::Author);
+      (
+         item.priority,
+         item.header == Header::Mark,
+         author.map(|owner| owner.decorator),
+      )
+   });
+   items
 }
 
 fn ensure_worker() -> &'static mpsc::Sender<u64> {
@@ -552,20 +631,28 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
          .spawn(move || {
             while let Ok(id) = rx.recv() {
                let mut any_visible = false;
+               let mut busy = false;
                for mid in batch(id, &rx) {
                   if !active() {
                      break;
                   }
-                  let Some((revision, partial)) = CACHE.read().ok().and_then(|map| {
-                     let partial = match map.get(mid)? {
-                        CacheEntry::Pending(_) => false,
-                        CacheEntry::Partial(_) => true,
+                  let Some((revision, partial, places)) = CACHE.read().ok().and_then(|map| {
+                     let (partial, places) = match map.get(mid)? {
+                        CacheEntry::Pending(_) => (false, &MESSAGE_PLACES[..]),
+                        CacheEntry::Partial(_) => (true, &MESSAGE_PLACES[..]),
+                        CacheEntry::Unanswered(_) => (true, &[][..]),
                         CacheEntry::Ready(_) => return None,
                      };
-                     Some((map.revision(mid)?, partial))
+                     Some((map.revision(mid)?, partial, places))
                   }) else {
                      continue;
                   };
+                  // Waiting for a busy plugin once is enough, or everything
+                  // else in the queue waits for each message it skipped.
+                  if busy && places.is_empty() {
+                     let _ = ensure_worker().send(mid);
+                     continue;
+                  }
                   let mut items = if partial {
                      Vec::new()
                   } else {
@@ -573,12 +660,14 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                         crate::js::ui::render_accessories(&engine, mid, revision)
                      })
                   };
-                  for decoration in MESSAGE_PLACES {
+                  for &decoration in places {
                      for rendered in phoenix_runtime::wasm_decorate(decoration, mid) {
                         RenderedAccessory::extend_message(&mut items, decoration, rendered, mid);
                      }
                   }
-                  any_visible |= complete(mid, items, revision);
+                  let author = phoenix_runtime::wasm_decorate_author(mid);
+                  busy |= !author.complete;
+                  any_visible |= complete(mid, items, author, revision, ensure_worker());
                }
                if any_visible {
                   redraw();
@@ -661,7 +750,7 @@ pub const INLINE_BUDGET: Duration = Duration::from_millis(2);
 /// Published author labels take precedence over what the worker last had from
 /// the same decorators, including when those now draw nothing.
 pub fn header_items(message_id: u64, published: Option<Answers>) -> Vec<RenderedAccessory> {
-   let mut items: Vec<_> = CACHE
+   let items = CACHE
       .read()
       .ok()
       .as_deref()
@@ -671,39 +760,16 @@ pub fn header_items(message_id: u64, published: Option<Answers>) -> Vec<Rendered
             .shown()
             .iter()
             .filter(|item| item.header != Header::No)
-            .filter(|item| {
-               // Only a tint has no owner, and an author's alone draws nothing.
-               item.header != Header::Author
-                  || !published.as_ref().is_some_and(|published| {
-                     item
-                        .owner
-                        .is_none_or(|owner| published.answered.contains(&owner.decorator))
-                  })
-            })
             .cloned()
             .collect()
       });
-   if let Some(published) = published {
-      for rendered in published.labels {
-         RenderedAccessory::extend_message(
-            &mut items,
-            Decoration::MessageAuthor,
-            rendered,
-            message_id,
-         );
-      }
-      // Match MESSAGE_PLACES when priorities tie: header, author, mark, with
-      // the authors in the order their decorators registered.
-      items.sort_by_key(|item| {
-         let author = item.owner.filter(|_| item.header == Header::Author);
-         (
-            item.priority,
-            item.header == Header::Mark,
-            author.map(|owner| owner.decorator),
-         )
-      });
+   match published {
+      Some(answers) => {
+         let labels = author_items(answers.labels, message_id);
+         with_author(items, labels, &answers.answered)
+      },
+      None => items,
    }
-   items
 }
 
 /// Fast read-only tint lookup for the header detours (called inside
@@ -1456,6 +1522,77 @@ mod tests {
          "header", "first", "new", "last", "mark"
       ]);
       assert_eq!(text(Some(vec![])), ["header", "first", "last", "mark"]);
+      CACHE.write().unwrap().remove(id);
+   }
+
+   #[test]
+   fn a_busy_author_decorator_keeps_its_label_and_is_asked_again() {
+      let id = (1 << 52) + 44;
+      let label = |decorator, text: &str| {
+         Rendered {
+            priority: 0,
+            tint: None,
+            decorator,
+            pieces: vec![Piece {
+               index: 0,
+               text:  text.to_owned(),
+               color: None,
+               icons: Vec::new(),
+            }],
+         }
+      };
+      let body = |text: &str| {
+         RenderedAccessory {
+            text: text.to_owned(),
+            ..RenderedAccessory::default()
+         }
+      };
+      let answers = |labels: Vec<Rendered>, complete| {
+         Answers {
+            answered: labels.iter().map(|drawn| drawn.decorator).collect(),
+            labels,
+            complete,
+         }
+      };
+      let shown = || {
+         CACHE
+            .read()
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .shown()
+            .iter()
+            .map(|item| item.text.clone())
+            .collect::<Vec<_>>()
+      };
+      let unanswered = || {
+         matches!(
+            CACHE.read().unwrap().get(id),
+            Some(CacheEntry::Unanswered(_))
+         )
+      };
+      let old = author_items(vec![label(8, "old 8"), label(9, "old 9")], id);
+      let revision = {
+         let mut map = CACHE.write().unwrap();
+         map.insert(id, CacheEntry::Pending([vec![body("old")], old].concat()));
+         map.revision(id).unwrap()
+      };
+      let (tx, rx) = mpsc::channel();
+      let first = answers(vec![label(9, "new 9")], false);
+      assert!(complete(id, vec![body("new")], first, revision, &tx));
+      assert_eq!(shown(), ["new", "old 8", "new 9"]);
+      assert!(unanswered());
+      assert_eq!(rx.try_iter().collect::<Vec<_>>(), [id]);
+      // A promise may settle in between.
+      add_resolved(id, body("late"), revision, Vec::new);
+      assert!(unanswered());
+      let still = answers(vec![label(9, "new 9")], false);
+      assert!(!complete(id, Vec::new(), still, revision + 1, &tx));
+      let last = answers(vec![label(8, "new 8"), label(9, "new 9")], true);
+      assert!(complete(id, Vec::new(), last, revision, &tx));
+      assert_eq!(shown(), ["new", "late", "new 8", "new 9"]);
+      assert!(!unanswered());
+      assert_eq!(rx.try_iter().count(), 0);
       CACHE.write().unwrap().remove(id);
    }
 

@@ -266,11 +266,7 @@ fn settle<T>(decorators: Vec<u64>, mut ask: impl FnMut(u64) -> Result<Option<T>,
 /// What each plugin decorating at `decoration` draws for `id`, by priority.
 /// Blocks on each plugin, and on a busy one more than once.
 #[must_use]
-pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
-   render_with(decoration, id, None).labels
-}
-
-fn render_with(decoration: Decoration, id: u64, member: Option<ui::MemberContext>) -> Answers {
+pub fn render(decoration: Decoration, id: u64, member: Option<ui::MemberContext>) -> Answers {
    // Plugins may register or drop decorators, so the lock goes before calling
    // them.
    let decorators = lock(&REGISTRATIONS)
@@ -314,7 +310,7 @@ pub fn render_member(member: GuildMember, crown: OwnerCrown) -> Answers {
          OwnerCrown::Drawn => Some(true),
       },
    };
-   render_with(Decoration::GuildMemberName, member.user, Some(context))
+   render(Decoration::GuildMemberName, member.user, Some(context))
 }
 
 /// The session and plugin tag of `decorator`, while it is registered.

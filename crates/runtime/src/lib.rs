@@ -731,12 +731,19 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
 /// Blocks on each plugin, so call it off Discord's UI threads.
 #[must_use]
 pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
-   wasm::decorations::render(decoration, id)
+   wasm::decorations::render(decoration, id, None).labels
 }
 
-/// What server member decorators draw for this particular membership. It isn't
-/// complete when a plugin stayed busy, so the caller can ask again. Like
+/// What wasm decorators draw beside the author of `message`. It isn't complete
+/// when a plugin stayed busy, so the caller can ask again. Like
 /// [`wasm_decorate`], this can block and belongs on a worker.
+#[must_use]
+pub fn wasm_decorate_author(message: u64) -> Answers {
+   wasm::decorations::render(Decoration::MessageAuthor, message, None)
+}
+
+/// What server member decorators draw for this particular membership. Like
+/// [`wasm_decorate_author`], it may not be complete and belongs on a worker.
 #[must_use]
 pub fn wasm_decorate_member(member: GuildMember, crown: OwnerCrown) -> Answers {
    wasm::decorations::render_member(member, crown)
